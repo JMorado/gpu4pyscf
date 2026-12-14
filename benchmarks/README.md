@@ -11,6 +11,7 @@ Machines and software versions
 - Psi4 on 32-core vCPU, AMD EPYC 7Y83 64-Core Processor
 
 Find more benchmarks in
+- [GPU response to external charges, with a worked example and equations](gpu_response/README.md)
 - [DF SCF, Gradient, Hessian / Q-Chem v6.1](https://github.com/pyscf/gpu4pyscf/tree/master/benchmarks/df/df_pyscf_qchem.md)
 - [DF SCF / Psi4 v1.8](https://github.com/pyscf/gpu4pyscf/tree/master/benchmarks/df/df_pyscf_psi4.md)
 - [Direct SCF, Gradient / Q-Chem v6.1](https://github.com/pyscf/gpu4pyscf/tree/master/benchmarks/scf/scf_pyscf_qchem.md)

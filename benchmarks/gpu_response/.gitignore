@@ -1,0 +1,11 @@
+benchmark/.venv
+benchmark/cublas13
+*.so
+*.npz
+*.log
+*.csv
+__pycache__/
+expansion/m5/fast/quartic/lxc.c
+expansion/m5/fast/speed/four-*/
+expansion/m5/fast/speed/paired-*/
+expansion/m5/fast/speed/labels/
