@@ -1,0 +1,185 @@
+# SYCL CI on JLSE GitLab (https://gitlab.jlse.anl.gov), running on chiatta
+# (Intel Data Center GPU Max / PVC) nodes via the Jacamar `batch` runner.
+# Counterpart of upstream's CUDA single-GPU job (.github/workflows/unittest.yml);
+# the SYCL backend is single-GPU only for now, so there is no multi-GPU job.
+#
+# Pipelines:
+#   - merge requests, pushes to the default branch, manual ("web") runs:
+#       build + test of this checkout.
+#   - pull requests of the upstream GitHub repo: a scheduled pipeline (POLL_PRS=true)
+#       runs pr-poller on a login node every few minutes; for each new or updated PR
+#       it starts a pipeline (PR_NUMBER set) that builds and tests that PR's merge
+#       ref, then publishes the logs (see .github/jlse/README.md).
+#
+# build : builds the SYCL backend (PVC AOT) and publishes the tree to the shared
+#         filesystem, keyed by pipeline id (single tile, ZE_AFFINITY_MASK=0).
+# test  : the scf + df suites (gpu4pyscf/scf gpu4pyscf/df) by default, sharded
+#         over all GPU tiles of the chiatta node -- one single-device pytest
+#         process per tile (ZE_AFFINITY_MASK=<tile>, numactl-bound to the tile's
+#         NUMA node).
+#
+# CI/CD variables (Settings > CI/CD > Variables): SYCL_TESTS, SYCL_ARCHITECTURES, CI_ROOT;
+# SYCL_TILES (default: all visible GPU tiles; never more than one test process
+# per tile), SYCL_TILE_OMP; SYCL_MODULES,
+# SYCL_MODULE_PATH, SYCL_CI_ENV_FILE; PR_REPO, PR_ALLOWED_ASSOCIATIONS, PR_MAX_TRIGGERS,
+# GITLAB_TRIGGER_TOKEN, GITHUB_GIST_TOKEN, GITHUB_STATUS_TOKEN,
+# GITHUB_COMMENT_TOKEN, GITHUB_READ_TOKEN.
+# See .github/jlse/ci_sycl.sh, poll_prs.py and report_pr.py.
+
+include:
+  - project: 'ci-resources/defaults'
+    ref: main
+    file:
+      - '/runners.yml'
+
+stages:
+  - poll
+  - build
+  - test
+  - report
+
+# Every PR pipeline runs on ref master (the trusted CI checkout; the PR code is
+# fetched as pull/N/merge), so GitLab's "auto-cancel redundant pipelines" would
+# let a new master push -- or another PR's pipeline -- cancel a running PR
+# pipeline (jobs are interruptible). Never auto-cancel on new commits.
+workflow:
+  # Every pipeline checks out master (trusted CI scripts), so GitLab labels them
+  # all with master's HEAD commit. Name them by what they actually do instead.
+  name: '$SYCL_PIPELINE_NAME'
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $POLL_PRS == "true"'
+      variables:
+        SYCL_PIPELINE_NAME: 'PR poller'
+    - if: '$PR_NUMBER'
+      variables:
+        SYCL_PIPELINE_NAME: 'SYCL CI: PR #$PR_NUMBER @ $PR_SHA'
+    - when: always
+      variables:
+        SYCL_PIPELINE_NAME: 'SYCL CI: $CI_COMMIT_REF_NAME @ $CI_COMMIT_SHORT_SHA ($CI_PIPELINE_SOURCE)'
+  auto_cancel:
+    on_new_commit: none
+
+# ci-resources/defaults has no chiatta runner yet, so define it here from the
+# same pieces its other runners use (id token, batch tag, ALCF proxy).
+.chiatta-runner:
+  extends: .batch-runner
+  # If a PR pipeline is cancelled/superseded, report_pr.py posts an "error"
+  # status so the SYCL CI check on the PR does not stay pending forever.
+  after_script:
+    - '[ "$CI_JOB_STATUS" = canceled ] && [ -n "${PR_NUMBER:-}" ] && python3 .github/jlse/report_pr.py canceled || true'
+  variables:
+    # --jobname shows up in qstat, e.g. gpu4pyscf-sycl-build-p42.
+    # chiatta limits a job to 2 h of walltime. The GitLab timeouts below are
+    # larger on purpose: they also cover the time the job waits in the queue.
+    JLSE_SCHEDULER_PARAMETERS: "-n 1 -t 120 -q chiatta --jobname gpu4pyscf-$CI_JOB_NAME-p$CI_PIPELINE_IID"
+    # See every PVC tile as a level_zero:gpu device from the start (ci_sycl.sh
+    # also defaults to this; set explicitly so it applies before anything runs).
+    # With ZE_FLAT_DEVICE_HIERARCHY=FLAT (set in ci_sycl.sh) the node's 8 cards
+    # show up as 16 GPU devices; the test job shards tests over all of them,
+    # one single-device process per tile (ZE_AFFINITY_MASK).
+    ONEAPI_DEVICE_SELECTOR: "level_zero:gpu"
+    HTTP_PROXY: "http://proxy.ftm.alcf.anl.gov:3128"
+    HTTPS_PROXY: "http://proxy.ftm.alcf.anl.gov:3128"
+    http_proxy: "http://proxy.ftm.alcf.anl.gov:3128"
+    https_proxy: "http://proxy.ftm.alcf.anl.gov:3128"
+    NO_PROXY: "localhost,127.0.0.1,.anl.gov"
+    GIT_DEPTH: "1"
+
+# Merge requests, default-branch pushes, manual runs, and PR pipelines started by
+# pr-poller. The polling schedule itself builds nothing.
+.sycl-rules:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $POLL_PRS == "true"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE =~ /^(trigger|pipeline)$/ && $PR_NUMBER'
+
+.pr-only-rules:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE =~ /^(trigger|pipeline)$/ && $PR_NUMBER'
+    # manual smoke test: Run pipeline (web) with PR_NUMBER/PR_SHA/PR_REPO set
+    - if: '$CI_PIPELINE_SOURCE == "web" && $PR_NUMBER'
+
+pr-poller:
+  stage: poll
+  extends: .shell-runner
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $POLL_PRS == "true"'
+  variables:
+    GIT_STRATEGY: fetch
+  script:
+    - python3 .github/jlse/poll_prs.py
+
+sycl-build:
+  stage: build
+  extends: [.chiatta-runner, .sycl-rules]
+  timeout: 3h
+  interruptible: true
+  script:
+    - .github/jlse/ci_sycl.sh build
+  artifacts:
+    when: always
+    expire_in: 2 weeks
+    paths:
+      - ci-logs/
+
+sycl-test:
+  stage: test
+  extends: [.chiatta-runner, .sycl-rules]
+  needs: [sycl-build]
+  timeout: 3h
+  interruptible: true
+  variables:
+    # scf + df suites run by default, sharded over all GPU tiles (much faster than
+    # one tile). To run other/different suites, set SYCL_TESTS (space-separated
+    # pytest paths) when starting a pipeline manually:
+    # Build > Pipelines > New pipeline > Variables.
+    # Test selection matches the upstream single-GPU CUDA CI exactly
+    # (unittest.yml): -m 'not slow and not benchmark and not special'
+    # -k 'not _high_cost' -- long/expensive tests are skipped the same way.
+    SYCL_TESTS: "gpu4pyscf/scf gpu4pyscf/df"
+  script:
+    - .github/jlse/ci_sycl.sh test $SYCL_TESTS
+  artifacts:
+    when: always
+    expire_in: 2 weeks
+    paths:
+      - ci-logs/
+
+# Publish the result of PR pipelines where contributors can read it without a
+# GitLab account: the full logs go to a PUBLIC gist, plus a commit status on the
+# PR when a token is set. No link here ever points at GitLab (it needs a login).
+#
+# No `needs:` here on purpose. GitLab skips a job whose `needs:` includes a
+# skipped job -- even with `optional: true` -- and that also overrides
+# `when: on_failure` (gitlab-org/gitlab#388866). With `needs: [sycl-build,
+# sycl-test]`, a failed build skips sycl-test, which in turn skipped
+# report-failure, leaving the "SYCL CI running (build + tests)" commit status
+# from pr-poller pending forever. Without `needs`, these jobs run at the end of
+# the report stage whenever the pipeline failed or succeeded, and the default
+# artifact download still gives report_pr.py the ci-logs/ of both jobs.
+.report:
+  stage: report
+  extends: [.shell-runner, .pr-only-rules]
+
+report-success:
+  extends: .report
+  rules:
+    - if: '$CI_PIPELINE_SOURCE =~ /^(trigger|pipeline)$/ && $PR_NUMBER'
+      when: on_success
+    - if: '$CI_PIPELINE_SOURCE == "web" && $PR_NUMBER'
+      when: on_success
+  script:
+    - python3 .github/jlse/report_pr.py success
+
+report-failure:
+  extends: .report
+  rules:
+    - if: '$CI_PIPELINE_SOURCE =~ /^(trigger|pipeline)$/ && $PR_NUMBER'
+      when: on_failure
+    - if: '$CI_PIPELINE_SOURCE == "web" && $PR_NUMBER'
+      when: on_failure
+  script:
+    - python3 .github/jlse/report_pr.py failure

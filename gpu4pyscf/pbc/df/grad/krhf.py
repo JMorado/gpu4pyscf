@@ -21,7 +21,6 @@ import ctypes
 import numpy as np
 import cupy as cp
 from pyscf import lib
-from pyscf.pbc.lib.kpts_helper import is_zero
 from pyscf.pbc.df import aft as aft_cpu
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
@@ -30,7 +29,7 @@ from gpu4pyscf.__config__ import props as gpu_specs
 from gpu4pyscf.gto.mole import RysIntEnvVars, _scale_sp_ctr_coeff
 from gpu4pyscf.pbc.df.int3c2e import (
     libpbc, POOL_SIZE, MAX_IMGS_PER_TASK, int3c2e_scheme, SRInt3c2eOpt,
-    _get_shl_pair_per_block, _counts_to_offsets)
+    _get_shl_pair_per_block, _counts_to_offsets, _scale_diagonal)
 from gpu4pyscf.pbc.df.int2c2e import Int2c2eOpt, _estimate_sr_2c2e_rcut
 from gpu4pyscf.pbc.df.rsdf_builder import LINEAR_DEP_THR, _unpack_cderi_v2
 from gpu4pyscf.pbc.df import ft_ao, aft_jk
@@ -43,8 +42,7 @@ from gpu4pyscf.pbc.tools.pbc import madelung, _Gv_wrap_around
 from gpu4pyscf.pbc.gto import int1e
 from gpu4pyscf.pbc.gto.cell import get_Gv_weights
 from gpu4pyscf.pbc.lib.kpts_helper import (
-    fft_matrix, kk_adapted_iter, conj_images_in_bvk_cell)
-from gpu4pyscf.pbc.tools.k2gamma import kpts_to_kmesh
+    fft_matrix, kk_adapted_iter, conj_kpts, kpts_to_bvkmesh, _normalize_kpts)
 from gpu4pyscf.pbc.df.rsdf_builder import estimate_ke_cutoff_for_omega, estimate_omega_for_ke_cutoff
 
 
@@ -55,11 +53,18 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
     Computes the first-order derivatives (nuclear gradients and strain
     derivatives) of the energy contributions from J and K terms per atom.
     '''
-    if kpts is None or kpts.ndim == 1:
+    if int3c2e_opt.pair_symmetry_level != 'sorted_shell':
+        opt = SRInt3c2eOpt(
+            int3c2e_opt.cell, int3c2e_opt.auxcell, int3c2e_opt.omega,
+            int3c2e_opt.bvkmesh, pair_symmetry_level='sorted_shell')
+        opt.rcut = int3c2e_opt.rcut
+        opt.mesh = int3c2e_opt.mesh
+        int3c2e_opt = opt.build(separate_dd=int3c2e_opt.dd_ft_opt is not None)
+    kpts, is_single_kpt = _normalize_kpts(int3c2e_opt.cell, kpts)
+    if is_single_kpt:
         assert dm.ndim == 2
         assert dm.dtype == np.float64
-        if kpts is not None:
-            assert is_zero(kpts)
+        assert kpts.is_gamma_only()
         return rhf._get_ejk_derivatives(
             int3c2e_opt, dm, hermi, j_factor, k_factor, exxdiv, omega, verbose,
             linear_dep_threshold)
@@ -107,11 +112,13 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
     naux = int(aux_loc[-1])
 
     assert nkpts == len(kpts)
+    sampling = kpts
+    kpts = kpts.kpts
     expLk = cp.exp(1j*cp.asarray(int3c2e_opt.bvkmesh_Ls.dot(kpts.T)))
     expLk_conj = expLk.conj()
     expLk_conjz = expLk_conj.view(np.float64).reshape(bvk_ncells,nkpts,2)
 
-    kpt_iters = kk_adapted_iter(int3c2e_opt.bvk_kmesh)
+    kpt_iters = kk_adapted_iter(int3c2e_opt.bvkmesh)
     kpt_iters = [(kp, kp_conj, cp.asarray(ki_idx, dtype=np.int32),
                   cp.asarray(kj_idx, dtype=np.int32))
                  for kp, kp_conj, ki_idx, kj_idx in kpt_iters]
@@ -120,7 +127,7 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
     nkpts_uniq = len(uniq_kpts)
 
     conj_mapping = cp.asarray(
-        conj_images_in_bvk_cell(int3c2e_opt.bvk_kmesh), dtype=np.int32)
+        conj_kpts(int3c2e_opt.bvkmesh), dtype=np.int32)
 
     mem_free = get_avail_mem(exclude_memory_pool=True)
     batch_size = blksize = 0
@@ -142,7 +149,7 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
 
     def sr_int3c2e():
         eval_j3c, _, aux_offsets = int3c2e_opt.int3c2e_evaluator(
-            aux_batch_size=None if batch_size >= naux else batch_size, cart=True)
+            aux_batch_size=None if batch_size >= naux else batch_size)
         aux_batches = len(aux_offsets) - 1
 
         max_aux_batch = int(np.diff(aux_offsets).max())
@@ -160,7 +167,7 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
             compressed = compressed.view(np.complex128)[:,:,:,0]
             for k_j2c, (kp, kp_conj, ki_idx, kj_idx) in enumerate(kpt_iters):
                 compressed_k = compressed[k_j2c]
-                # Primitive diagonal blocks are added twice when unpacking.
+                # Generated-shell diagonal blocks are added twice when unpacking.
                 compressed_k[:,compact_diag] *= .5
                 for k0, k1 in lib.prange(0, naux_in_batch, blksize):
                     aux0, aux1 = aux_start + k0, aux_start + k1
@@ -190,7 +197,7 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
     log.debug('Set 2c2e integrals precision %g', precision)
     rcut = _estimate_sr_2c2e_rcut(auxcell, int3c2e_opt.omega, precision)
     with lib.temporary_env(auxcell, rcut=rcut):
-        int2c2e_opt = Int2c2eOpt(auxcell, int3c2e_opt.bvk_kmesh)
+        int2c2e_opt = Int2c2eOpt(auxcell, int3c2e_opt.bvkmesh)
     j2c = int2c2e_opt.int2c2e(
         uniq_kpts, sort_output=False, omega=-int3c2e_opt.omega)
     if j2c.dtype == np.float64:
@@ -227,14 +234,14 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
     eval_compact = None
     if n_compact_pairs > 0:
         eval_compact = ft_opt.ft_evaluator(
-            compressing=True, cart=True, original_ao_order=False)[0]
+            compressing=True)[0]
     if separated_dd:
         wcoulG_FR0 = cp.empty_like(wcoulG_LR0)
         wcoulG_FR1 = cp.empty_like(wcoulG_LR1)
         for k, kpt in enumerate(uniq_kpts):
             wcoulG_FR0[k], wcoulG_FR1[k] = get_wcoulG(cell, Gv + kpt, -omega)
         eval_dd = dd_ft_opt.ft_evaluator(
-            compressing=True, cart=True, original_ao_order=False)[0]
+            compressing=True)[0]
 
     def eval_ft(Gv, out=None):
         result = ndarray((nao_pair, len(Gv)), dtype=np.complex128, buffer=out)
@@ -245,7 +252,7 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
         return result
 
     def unpack_ft(pqG_compressed, kj_idx, work=None, out=None):
-        # Full primitive diagonal blocks need half weights before addition.
+        # Full generated-shell diagonal blocks need half weights before addition.
         pqG_compressed[diag_idx] *= .5
         pqG = _unpack_cderi_v2(
             pqG_compressed.T, pair_addresses, kj_idx, conj_mapping,
@@ -417,6 +424,7 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
         compact_buf, work = _allocate(nao_pair*Gblksize*2, work)
         ao_buf, work = _allocate(ao_size*Gblksize*2, work)
         scratch1, scratch2 = _allocate(scratch1_size*Gblksize*2, work)
+        stream = cp.cuda.get_current_stream()
         for p0, p1 in lib.prange(0, ngrids, Gblksize):
             nGv = p1 - p0
             auxG = ft_ao.ft_ao(auxcell, Gk[:,p0:p1].reshape(-1,3), out=aux_buf).T
@@ -458,6 +466,8 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
                 if separated_dd:
                     indexed_scale(dm_vG, response_idx[n_compact_pairs:], wcoulG_FR0[j2c_idx,p0:p1])
                 GvT = cp.asarray((Gv[p0:p1]+kpts[kp]).T.ravel())
+                _scale_diagonal(
+                    dm_vG.reshape(-1,nao,nao,nGv), cell.p_ao_loc, aux_axis=-1)
                 err = kern(
                     ctypes.cast(ejk_sigma_lr[:-3].data.ptr, ctypes.c_void_p),
                     ctypes.cast(ejk_sigma_lr[-3:].data.ptr, ctypes.c_void_p),
@@ -470,7 +480,7 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
                     ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),
                     ctypes.cast(bas_ij_img_idx.data.ptr, ctypes.c_void_p),
                     ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
-                    ctypes.c_int(ft_opt.permutation_symmetry))
+                    ctypes.c_void_p(stream.ptr))
                 if err != 0:
                     raise RuntimeError('PBC_ft_aopair_ek_deriv failed')
                 LpqG = None
@@ -524,7 +534,8 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
                     null_ptr,
                     ctypes.cast(dm_auxG.data.ptr, ctypes.c_void_p),
                     ctypes.cast(GkT.data.ptr, ctypes.c_void_p),
-                    ctypes.byref(aux_ft_envs), ctypes.c_int(nGv))
+                    ctypes.byref(aux_ft_envs), ctypes.c_int(nGv),
+                    ctypes.c_void_p(stream.ptr))
                 if err != 0:
                     raise RuntimeError('ft_ao_deriv failed')
                 pqG = pqG_compressed = tmp = ijG = dm_auxG1 = dm_oo_k = None
@@ -627,6 +638,7 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
                      out=compressed_real)
             contract('ktr,Lk->tLr', compressed.imag, expLk_conj.imag,
                      alpha=-1, beta=1, out=compressed_real)
+            compressed_real[compact_diag] *= .5
             err = kern(
                 ctypes.cast(ejk_sigma_sr[:-3].data.ptr, ctypes.c_void_p),
                 ctypes.cast(ejk_sigma_sr[-3:].data.ptr, ctypes.c_void_p),
@@ -652,7 +664,8 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
                 ctypes.c_int(naux_in_batch),
                 ctypes.cast(diffuse_exps.data.ptr, ctypes.c_void_p),
                 ctypes.cast(diffuse_coefs.data.ptr, ctypes.c_void_p),
-                ctypes.c_float(log_cutoff))
+                ctypes.c_float(log_cutoff),
+                ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
             if err != 0:
                 raise RuntimeError('PBCsr_ejk_int3c2e_deriv failed')
         ejk_sigma += ejk_sigma_sr * 2
@@ -663,14 +676,14 @@ def _get_ejk_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, j_factor=1., k_fac
     if (exxdiv == 'ewald' and
         (cell.dimension == 3 or
          (cell.dimension == 2 and cell.low_dim_ft_type != 'inf_vacuum'))):
-        bvk_kmesh = int3c2e_opt.bvk_kmesh
-        s0 = int1e.int1e_ovlp(cell, kpts, bvk_kmesh)
+        bvkmesh = int3c2e_opt.bvkmesh
+        s0 = int1e.int1e_ovlp(cell, kpts, bvkmesh)
         k_dm = contract('kpq,kqr->kpr', dm, s0)
         k_dm = contract('kpr,krs->kps', k_dm, dm)
         # The k_factor was previously scaled by 1/nkpts^2.
         k_factor *= nkpts**2
-        de_ewald = int1e.ovlp_derivatives(cell, k_dm, kpts, bvk_kmesh)
-        exx_0, exx_1 = aft_jk._exxdiv_ewald_strain_deriv(cell.cell, kpts, -omega)
+        de_ewald = int1e.ovlp_derivatives(cell, k_dm, kpts, bvkmesh)
+        exx_0, exx_1 = aft_jk._exxdiv_ewald_strain_deriv(cell.cell, sampling, -omega)
         de_ewald *= -.5 * k_factor * exx_0 / nkpts
         ejk_sigma += de_ewald
 
@@ -684,7 +697,15 @@ def _get_ej_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, omega=None,
     '''
     Computes the first-order derivatives of the Coulomb energy
     '''
+    if int3c2e_opt.pair_symmetry_level != 'sorted_shell':
+        opt = SRInt3c2eOpt(
+            int3c2e_opt.cell, int3c2e_opt.auxcell, int3c2e_opt.omega,
+            int3c2e_opt.bvkmesh, pair_symmetry_level='sorted_shell')
+        opt.rcut = int3c2e_opt.rcut
+        opt.mesh = int3c2e_opt.mesh
+        int3c2e_opt = opt.build(separate_dd=int3c2e_opt.dd_ft_opt is not None)
     cell = int3c2e_opt.cell
+    kpts, _ = _normalize_kpts(cell, kpts)
     auxcell = int3c2e_opt.auxcell
     log = logger.new_logger(cell, verbose)
     t0 = log.init_timer()
@@ -695,7 +716,12 @@ def _get_ej_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, omega=None,
         dm[:] *= .5
     has_compact = len(int3c2e_opt.img_idx) > 0
     if has_compact:
-        auxvec = int3c2e_opt.contract_dm(dm, kpts, hermi=1)
+        contraction_opt = SRInt3c2eOpt(
+            cell, auxcell, int3c2e_opt.omega, int3c2e_opt.bvkmesh,
+            pair_symmetry_level='recontracted_shell')
+        contraction_opt.rcut = int3c2e_opt.rcut
+        contraction_opt.build(separate_dd=int3c2e_opt.dd_ft_opt is not None)
+        auxvec = contraction_opt.contract_dm(dm, kpts, hermi=1)
     else:
         auxvec = cp.zeros(auxcell.cell.nao)
     t0 = log.timer_debug1('contract dm', *t0)
@@ -705,14 +731,14 @@ def _get_ej_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, omega=None,
     nao = dm.shape[-1]
     naux = int(aux_loc[-1])
 
-    if kpts is None or is_zero(kpts):
+    if kpts.is_gamma_only():
         dm = cp.asarray(dm.real, order='C')
         nkpts = 1
     else:
         assert len(int3c2e_opt.bvkmesh_Ls) == len(kpts)
         nkpts = len(kpts)
         #:expLk = cp.exp(1j*asarray(int3c2e_opt.bvkmesh_Ls).dot(asarray(kpts).T))
-        expLk = fft_matrix(int3c2e_opt.bvk_kmesh)
+        expLk = fft_matrix(int3c2e_opt.bvkmesh)
         dm = contract('Lk,kpq->Lpq', expLk, dm)
         dm = cp.asarray(dm.real, order='C')
         dm *= 1./nkpts
@@ -753,7 +779,7 @@ def _get_ej_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, omega=None,
         eval_ft = None
         if len(ft_opt.img_idx) > 0:
             eval_ft = ft_opt.ft_evaluator(
-                compressing=True, cart=True, original_ao_order=False)[0]
+                compressing=True)[0]
 
         if len(ft_opt.img_idx) == 0 and not update_metric:
             return auxvec_LR, rhoG
@@ -866,6 +892,7 @@ def _get_ej_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, omega=None,
             vG += vG_FR
         GvT = cp.asarray(Gv.T.ravel())
         ej_sigma_aux = cp.zeros([cell.natm+3, 3])
+        stream = cp.cuda.get_current_stream()
         err = libpbc.PBC_ft_ao_deriv(
             ctypes.cast(ej_sigma_aux[:-3].data.ptr, ctypes.c_void_p),
             ctypes.cast(ej_sigma_aux[-3:].data.ptr, ctypes.c_void_p),
@@ -873,10 +900,12 @@ def _get_ej_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, omega=None,
             ctypes.cast(vG.data.ptr, ctypes.c_void_p),
             ctypes.cast(GvT.data.ptr, ctypes.c_void_p),
             ctypes.byref(aux_ft_envs),
-            ctypes.c_int(ngrids))
+            ctypes.c_int(ngrids),
+            ctypes.c_void_p(stream.ptr))
         if err != 0:
             raise RuntimeError('ft_ao_deriv failed')
 
+        dm_weighted = _scale_diagonal(dm.copy(), cell.p_ao_loc)
         ej_sigma_lr = cp.zeros([cell.natm+3, 3])
         vG_conj = rho_auxG.conj() * wcoulG_LR0
         nbatches_shl_pair = len(shl_pair_offsets) - 1
@@ -884,7 +913,7 @@ def _get_ej_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, omega=None,
             err = libpbc.PBC_ft_aopair_ej_deriv(
                 ctypes.cast(ej_sigma_lr[:-3].data.ptr, ctypes.c_void_p),
                 ctypes.cast(ej_sigma_lr[-3:].data.ptr, ctypes.c_void_p),
-                ctypes.cast(dm.data.ptr, ctypes.c_void_p),
+                ctypes.cast(dm_weighted.data.ptr, ctypes.c_void_p),
                 ctypes.cast(vG_conj.data.ptr, ctypes.c_void_p),
                 ctypes.cast(GvT.data.ptr, ctypes.c_void_p),
                 ctypes.byref(aft_envs),
@@ -894,7 +923,7 @@ def _get_ej_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, omega=None,
                 ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),
                 ctypes.cast(bas_ij_img_idx.data.ptr, ctypes.c_void_p),
                 ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
-                ctypes.c_int(ft_opt.permutation_symmetry))
+                ctypes.c_void_p(stream.ptr))
             if err != 0:
                 raise RuntimeError('PBC_ft_aopair_ej_deriv failed')
 
@@ -903,7 +932,7 @@ def _get_ej_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, omega=None,
             err = libpbc.PBC_ft_aopair_ej_deriv(
                 ctypes.cast(ej_sigma_lr[:-3].data.ptr, ctypes.c_void_p),
                 ctypes.cast(ej_sigma_lr[-3:].data.ptr, ctypes.c_void_p),
-                ctypes.cast(dm.data.ptr, ctypes.c_void_p),
+                ctypes.cast(dm_weighted.data.ptr, ctypes.c_void_p),
                 ctypes.cast(vG_conj.data.ptr, ctypes.c_void_p),
                 ctypes.cast(GvT.data.ptr, ctypes.c_void_p),
                 ctypes.byref(aft_envs),
@@ -913,7 +942,7 @@ def _get_ej_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, omega=None,
                 ctypes.cast(dd_bas_ij_idx.data.ptr, ctypes.c_void_p),
                 ctypes.cast(dd_bas_ij_img_idx.data.ptr, ctypes.c_void_p),
                 ctypes.cast(dd_shl_pair_offsets.data.ptr, ctypes.c_void_p),
-                ctypes.c_int(ft_opt.permutation_symmetry))
+                ctypes.c_void_p(stream.ptr))
             if err != 0:
                 raise RuntimeError('PBC_ft_aopair_ej_deriv failed')
 
@@ -958,6 +987,7 @@ def _get_ej_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, omega=None,
         diffuse_coefs = cp.asarray(int3c2e_opt.diffuse_coefs)
         log_cutoff = math.log(int3c2e_opt.cutoff)
 
+        dm_weighted = _scale_diagonal(dm.copy(), cell.p_ao_loc)
         ej_sigma_sr = cp.zeros([cell.natm+3, 3])
         workers = gpu_specs['multiProcessorCount']
         pool = cp.empty(workers * POOL_SIZE*(MAX_IMGS_PER_TASK+2) + 1, dtype=np.uint32)
@@ -968,7 +998,7 @@ def _get_ej_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, omega=None,
         err = kern(
             ctypes.cast(ej_sigma_sr[:-3].data.ptr, ctypes.c_void_p),
             ctypes.cast(ej_sigma_sr[-3:].data.ptr, ctypes.c_void_p),
-            ctypes.cast(dm.data.ptr, ctypes.c_void_p),
+            ctypes.cast(dm_weighted.data.ptr, ctypes.c_void_p),
             ctypes.cast(auxvec.data.ptr, ctypes.c_void_p),
             ctypes.c_double(-int3c2e_opt.omega),
             ctypes.byref(int3c2e_envs),
@@ -990,7 +1020,8 @@ def _get_ej_derivatives(int3c2e_opt, dm, kpts=None, hermi=0, omega=None,
             ctypes.c_int(naux),
             ctypes.cast(diffuse_exps.data.ptr, ctypes.c_void_p),
             ctypes.cast(diffuse_coefs.data.ptr, ctypes.c_void_p),
-            ctypes.c_float(log_cutoff))
+            ctypes.c_float(log_cutoff),
+            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
         if err != 0:
             raise RuntimeError('PBCsr_ejk_int3c2e_deriv failed')
         ej_sigma += ej_sigma_sr * 2
@@ -1054,17 +1085,15 @@ def _j_energy_per_atom(int3c2e_opt, dm, kpts=None, hermi=0, omega=None,
         int3c2e_opt, dm, kpts, hermi, omega, verbose, linear_dep_threshold)[:-3]
 
 def get_pp_loc_part1_grad(cell, dm, kpts=None, hermi=0, with_pseudo=True, verbose=None):
+    kpts, _ = _normalize_kpts(cell, kpts)
     log = logger.new_logger(cell, verbose)
     t0 = log.init_timer()
 
-    is_single_kpt = kpts is not None and kpts.ndim == 1
-    is_gamma_point = kpts is None or is_zero(kpts)
-    if is_single_kpt:
-        kpts = kpts.reshape(1, 3)
+    is_gamma_point = kpts.is_gamma_only()
     if is_gamma_point:
-        bvk_kmesh = np.ones(3, dtype=int)
+        bvkmesh = np.ones(3, dtype=int)
     else:
-        bvk_kmesh = kpts_to_kmesh(cell, kpts, bound_by_supmol=True)
+        bvkmesh = kpts_to_bvkmesh(cell, kpts, bound_by_supmol=True)
 
     # Guess range-separation parameter based on system size
     omega = 0.4
@@ -1080,7 +1109,9 @@ def get_pp_loc_part1_grad(cell, dm, kpts=None, hermi=0, with_pseudo=True, verbos
               omega, ke_cutoff, mesh)
 
     fakenuc = aft_cpu._fake_nuc(cell, with_pseudo=with_pseudo)
-    int3c2e_opt = SRInt3c2eOpt(cell, fakenuc, omega=-omega, bvk_kmesh=bvk_kmesh).build()
+    int3c2e_opt = SRInt3c2eOpt(
+        cell, fakenuc, omega=-omega, bvkmesh=bvkmesh,
+        pair_symmetry_level='sorted_shell').build()
     charges = -cp.asarray(cell.atom_charges(), dtype=np.float64)
 
     cell = int3c2e_opt.cell
@@ -1092,14 +1123,14 @@ def get_pp_loc_part1_grad(cell, dm, kpts=None, hermi=0, with_pseudo=True, verbos
         dm = transpose_sum(dm, inplace=True)
         dm[:] *= .5
 
-    if kpts is None or is_zero(kpts):
+    if kpts.is_gamma_only():
         dm = cp.asarray(dm.real, order='C')
         nkpts = 1
     else:
         assert len(int3c2e_opt.bvkmesh_Ls) == len(kpts)
         nkpts = len(kpts)
         #:expLk = cp.exp(1j*asarray(int3c2e_opt.bvkmesh_Ls).dot(asarray(kpts).T))
-        expLk = fft_matrix(int3c2e_opt.bvk_kmesh)
+        expLk = fft_matrix(int3c2e_opt.bvkmesh)
         dm = contract('Lk,kpq->Lpq', expLk, dm)
         dm = cp.asarray(dm.real, order='C')
         dm *= 1./nkpts
@@ -1127,7 +1158,7 @@ def get_pp_loc_part1_grad(cell, dm, kpts=None, hermi=0, with_pseudo=True, verbos
     naux = int(aux_loc[-1])
 
     eval_ft = ft_opt.ft_evaluator(
-        compressing=True, cart=True, original_ao_order=False)[0]
+        compressing=True)[0]
     pair_addresses, diag_idx = ft_opt.pair_and_diag_indices(
         cart=True, original_ao_order=False)
     i_addr, j_addr = divmod(pair_addresses, bvk_ncells * nao)
@@ -1170,16 +1201,19 @@ def get_pp_loc_part1_grad(cell, dm, kpts=None, hermi=0, with_pseudo=True, verbos
     aux_ft_envs = RysIntEnvVars.new(
         auxcell.natm, auxcell.nbas, auxcell._atm, auxcell._bas,
         _scale_sp_ctr_coeff(auxcell), auxcell.ao_loc)
+    stream = cp.cuda.get_current_stream()
     err = libpbc.PBC_ft_ao_deriv(
         ctypes.cast(ej_sigma_aux[:-3].data.ptr, ctypes.c_void_p),
         ctypes.cast(ej_sigma_aux[-3:].data.ptr, ctypes.c_void_p),
         ctypes.cast(charges.data.ptr, ctypes.c_void_p),
         ctypes.cast(vG.data.ptr, ctypes.c_void_p),
         ctypes.cast(GvT.data.ptr, ctypes.c_void_p),
-        ctypes.byref(aux_ft_envs), ctypes.c_int(ngrids))
+        ctypes.byref(aux_ft_envs), ctypes.c_int(ngrids),
+        ctypes.c_void_p(stream.ptr))
     if err != 0:
         raise RuntimeError('ft_ao_deriv failed')
 
+    dm_weighted = _scale_diagonal(dm.copy(), cell.p_ao_loc)
     ej_sigma_lr = cp.zeros([cell.natm+3, 3])
     vG_conj = rho_nucG.conj() * wcoulG_LR0
     vG_conj[0] += pp_G0_term
@@ -1189,7 +1223,7 @@ def get_pp_loc_part1_grad(cell, dm, kpts=None, hermi=0, with_pseudo=True, verbos
     err = libpbc.PBC_ft_aopair_ej_deriv(
         ctypes.cast(ej_sigma_lr[:-3].data.ptr, ctypes.c_void_p),
         ctypes.cast(ej_sigma_lr[-3:].data.ptr, ctypes.c_void_p),
-        ctypes.cast(dm.data.ptr, ctypes.c_void_p),
+        ctypes.cast(dm_weighted.data.ptr, ctypes.c_void_p),
         ctypes.cast(vG_conj.data.ptr, ctypes.c_void_p),
         ctypes.cast(GvT.data.ptr, ctypes.c_void_p),
         ctypes.byref(aft_envs),
@@ -1199,7 +1233,7 @@ def get_pp_loc_part1_grad(cell, dm, kpts=None, hermi=0, with_pseudo=True, verbos
         ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),
         ctypes.cast(bas_ij_img_idx.data.ptr, ctypes.c_void_p),
         ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
-        ctypes.c_int(ft_opt.permutation_symmetry))
+        ctypes.c_void_p(stream.ptr))
     if err != 0:
         raise RuntimeError('PBC_ft_aopair_ej_deriv failed')
 
@@ -1236,6 +1270,7 @@ def get_pp_loc_part1_grad(cell, dm, kpts=None, hermi=0, with_pseudo=True, verbos
     diffuse_coefs = cp.asarray(int3c2e_opt.diffuse_coefs)
     log_cutoff = math.log(int3c2e_opt.cutoff)
 
+    dm_weighted = _scale_diagonal(dm.copy(), cell.p_ao_loc)
     ej_sigma_sr = cp.zeros([cell.natm+3, 3])
     workers = gpu_specs['multiProcessorCount']
     pool = cp.empty(workers * POOL_SIZE*(MAX_IMGS_PER_TASK+2) + 1, dtype=np.uint32)
@@ -1246,7 +1281,7 @@ def get_pp_loc_part1_grad(cell, dm, kpts=None, hermi=0, with_pseudo=True, verbos
     err = kern(
         ctypes.cast(ej_sigma_sr[:-3].data.ptr, ctypes.c_void_p),
         ctypes.cast(ej_sigma_sr[-3:].data.ptr, ctypes.c_void_p),
-        ctypes.cast(dm.data.ptr, ctypes.c_void_p),
+        ctypes.cast(dm_weighted.data.ptr, ctypes.c_void_p),
         ctypes.cast(charges.data.ptr, ctypes.c_void_p),
         ctypes.c_double(-int3c2e_opt.omega),
         ctypes.byref(int3c2e_envs),
@@ -1268,7 +1303,8 @@ def get_pp_loc_part1_grad(cell, dm, kpts=None, hermi=0, with_pseudo=True, verbos
         ctypes.c_int(naux),
         ctypes.cast(diffuse_exps.data.ptr, ctypes.c_void_p),
         ctypes.cast(diffuse_coefs.data.ptr, ctypes.c_void_p),
-        ctypes.c_float(log_cutoff))
+        ctypes.c_float(log_cutoff),
+        ctypes.c_void_p(stream.ptr))
     if err != 0:
         raise RuntimeError('PBCsr_ejk_int3c2e_deriv failed')
     ej_sigma += ej_sigma_sr * 2

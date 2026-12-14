@@ -1,6 +1,4 @@
 
-#include <cuda.h>
-#include <cuda_runtime.h>
 #include "gvhf-rys/vhf.cuh"
 #include "gvhf-rys/rys_roots_for_k.cu"
 #include "gvhf-rys/rys_contract_k.cuh"
@@ -2546,7 +2544,7 @@ int PBCrys_k_unrolled(RysIntEnvVars *envs, JKMatrix *kmat, BoundsInfo *bounds,
                     int nimgs, int nimgs_uniq_pair, int nbas_cell0, int nao,
                     float *q_cond_ij, float *q_cond_kl,
                     float *s_cond_ij, float *s_cond_kl, float *diffuse_exps,
-                    float dm_penalty, int64_t *pool, int *head, int workers)
+                    float dm_penalty, int64_t *pool, int *head, int workers, cudaStream_t stream)
 {
     int li = bounds->li;
     int lj = bounds->lj;

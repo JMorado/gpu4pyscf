@@ -26,20 +26,53 @@
 #define GOUT_WIDTH      36
 #define GOUT_WIDTH_IP1  18
 
+// Backend-agnostic prologue for the 1D overlap kernels in this file.
+// setup_context() is the first statement; DYNAMIC_SHARED_PTR declares the
+// dynamic shared allocation in place (extern __shared__ in CUDA, work-group
+// scratch memory in SYCL).
+#define KERNEL_SETUP() \
+    setup_context(); \
+    DECLARE_SHARED(int, shl_pair0); \
+    DECLARE_SHARED(int, shl_pair1); \
+    DECLARE_SHARED(int, li); \
+    DECLARE_SHARED(int, lj); \
+    DECLARE_SHARED(int, iprim); \
+    DECLARE_SHARED(int, jprim); \
+    DECLARE_SHARED(int, gout_stride); \
+    DECLARE_SHARED(int, nsp_per_block); \
+    DYNAMIC_SHARED_PTR(double, g); \
+    int sp_block_id = blockIdx_x; \
+    int thread_id = threadIdx_x;
+
+// Abstracts 1D kernel launch for overlap integrals. Used 4x in this file.
+// cudaFuncSetAttribute (where needed) must be placed outside this macro.
+//
+// The PBCIntEnvVars struct is owned by these macros, not passed by the caller:
+// `*envs` is copied into a host-local `*envs` before launch, so the SYCL
+// [=] capture holds it by value (the raw host pointer `envs` must not be
+// dereferenced on the device). CUDA copies the value into kernel params.
+//   LAUNCH_OVERLAP_KERNEL -> KERNEL(out, envs, <rest>)
+#define LAUNCH_OVERLAP_KERNEL(KERNEL, nbatches_, out_, ...) { \
+    auto blocks = make_grid(nbatches_); \
+    auto threads = make_block(THREADS); \
+    LAUNCH_KERNEL( KERNEL, blocks, threads, shm_size, stream, out_, *envs, __VA_ARGS__); \
+    cudaError_t err = cudaGetLastError(); \
+    if (err != cudaSuccess) { \
+        fprintf(stderr, "CUDA Error in " #KERNEL ": %s\n", cudaGetErrorString(err)); \
+        return 1; \
+    } \
+}
+
 __global__ static
 void int1e_ovlp_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
                        int *shl_pair_offsets, int *gout_stride_lookup,
-                       int naoi, int naoj, size_t ij_offset)
+                  int naoi, int naoj, size_t ij_offset)
 {
-    int sp_block_id = blockIdx.x;
-    int thread_id = threadIdx.x;
+    KERNEL_SETUP();
     int nbas = envs.cell0_nbas * envs.bvk_ncells;
     int *bas = envs.bas;
     double *env = envs.env;
     double *img_coords = envs.img_coords;
-    __shared__ int shl_pair0, shl_pair1;
-    __shared__ int li, lj, iprim, jprim;
-    __shared__ int gout_stride, nsp_per_block;
     if (thread_id == 0) {
         shl_pair0 = shl_pair_offsets[sp_block_id];
         shl_pair1 = shl_pair_offsets[sp_block_id+1];
@@ -58,7 +91,6 @@ void int1e_ovlp_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
     int gout_id = thread_id / nsp_per_block;
     int g_size = (li + 1) * (lj + 1);
     int gx_len = g_size * nsp_per_block;
-    extern __shared__ double g[];
     double *gx = g + sp_id;
     double *gy = g + gx_len + sp_id;
     double *gz = g + gx_len * 2 + sp_id;
@@ -153,7 +185,8 @@ void int1e_ovlp_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
             int jshp = jsh % nbas;
             int i0 = ao_loc[ish];
             int j0 = ao_loc[jshp];
-            double *out_subblock = out + (cell_id*naoi+i0) * naoj + j0 - ij_offset;
+            // Promote to size_t before multiplying to prevent 32-bit signed overflow.
+            double *out_subblock = out + ((size_t)cell_id*naoi+i0) * naoj + j0 - ij_offset;
 #pragma unroll
             for (int n = 0; n < GOUT_WIDTH; ++n) {
                 int ij = n*gout_stride+gout_id;
@@ -169,17 +202,13 @@ void int1e_ovlp_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
 static __global__
 void int1e_kin_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
                       int *shl_pair_offsets, int *gout_stride_lookup,
-                      int naoi, int naoj, size_t ij_offset)
+                  int naoi, int naoj, size_t ij_offset)
 {
-    int sp_block_id = blockIdx.x;
-    int thread_id = threadIdx.x;
+    KERNEL_SETUP();
     int nbas = envs.cell0_nbas * envs.bvk_ncells;
     int *bas = envs.bas;
     double *env = envs.env;
     double *img_coords = envs.img_coords;
-    __shared__ int shl_pair0, shl_pair1;
-    __shared__ int li, lj, iprim, jprim;
-    __shared__ int gout_stride, nsp_per_block;
     if (thread_id == 0) {
         shl_pair0 = shl_pair_offsets[sp_block_id];
         shl_pair1 = shl_pair_offsets[sp_block_id+1];
@@ -198,7 +227,6 @@ void int1e_kin_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
     int gout_id = thread_id / nsp_per_block;
     int g_size = (li + 3) * (lj + 1);
     int gx_len = g_size * nsp_per_block;
-    extern __shared__ double g[];
     double *gx = g + sp_id;
     double *gy = g + gx_len + sp_id;
     double *gz = g + gx_len * 2 + sp_id;
@@ -306,7 +334,8 @@ void int1e_kin_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
             int jshp = jsh % nbas;
             int i0 = ao_loc[ish];
             int j0 = ao_loc[jshp];
-            double *out_subblock = out + (cell_id*naoi+i0) * naoj + j0 - ij_offset;
+            // Promote to size_t before multiplying to prevent 32-bit signed overflow.
+            double *out_subblock = out + ((size_t)cell_id*naoi+i0) * naoj + j0 - ij_offset;
 #pragma unroll
             for (int n = 0; n < GOUT_WIDTH; ++n) {
                 int ij = n*gout_stride+gout_id;
@@ -322,17 +351,13 @@ void int1e_kin_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
 static __global__
 void int1e_ipovlp_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
                          int *shl_pair_offsets, int *gout_stride_lookup,
-                         int naoi, int naoj, size_t ij_offset)
+                  int naoi, int naoj, size_t ij_offset)
 {
-    int sp_block_id = blockIdx.x;
-    int thread_id = threadIdx.x;
+    KERNEL_SETUP();
     int nbas = envs.cell0_nbas * envs.bvk_ncells;
     int *bas = envs.bas;
     double *env = envs.env;
     double *img_coords = envs.img_coords;
-    __shared__ int shl_pair0, shl_pair1;
-    __shared__ int li, lj, iprim, jprim;
-    __shared__ int gout_stride, nsp_per_block;
     if (thread_id == 0) {
         shl_pair0 = shl_pair_offsets[sp_block_id];
         shl_pair1 = shl_pair_offsets[sp_block_id+1];
@@ -351,7 +376,6 @@ void int1e_ipovlp_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
     int gout_id = thread_id / nsp_per_block;
     int g_size = (li + 2) * (lj + 1);
     int gx_len = g_size * nsp_per_block;
-    extern __shared__ double g[];
     double *gx = g + sp_id;
     double *gy = g + gx_len + sp_id;
     double *gz = g + gx_len * 2 + sp_id;
@@ -457,12 +481,12 @@ void int1e_ipovlp_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
         if (pair_ij < shl_pair1) {
             int *ao_loc = envs.ao_loc;
             int nbas = envs.cell0_nbas;
-            size_t nao2 = naoi * naoj;
+            size_t nao2 = (size_t)naoi * naoj;
             int cell_id = jsh / nbas;
             int jshp = jsh % nbas;
             int i0 = ao_loc[ish];
             int j0 = ao_loc[jshp];
-            double *outx = out + cell_id*nao2*3 + i0 * naoj + j0 - ij_offset;
+            double *outx = out + cell_id*nao2*3 + (size_t)i0 * naoj + j0 - ij_offset;
             double *outy = outx + nao2;
             double *outz = outx + nao2 * 2;
             int nfi = c_nf[li];
@@ -485,17 +509,13 @@ void int1e_ipovlp_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
 static __global__
 void int1e_ipkin_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
                         int *shl_pair_offsets, int *gout_stride_lookup,
-                        int naoi, int naoj, size_t ij_offset)
+                  int naoi, int naoj, size_t ij_offset)
 {
-    int sp_block_id = blockIdx.x;
-    int thread_id = threadIdx.x;
+    KERNEL_SETUP();
     int nbas = envs.cell0_nbas * envs.bvk_ncells;
     int *bas = envs.bas;
     double *env = envs.env;
     double *img_coords = envs.img_coords;
-    __shared__ int shl_pair0, shl_pair1;
-    __shared__ int li, lj, iprim, jprim;
-    __shared__ int gout_stride, nsp_per_block;
     if (thread_id == 0) {
         shl_pair0 = shl_pair_offsets[sp_block_id];
         shl_pair1 = shl_pair_offsets[sp_block_id+1];
@@ -514,7 +534,6 @@ void int1e_ipkin_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
     int gout_id = thread_id / nsp_per_block;
     int g_size = (li + 4) * (lj + 1);
     int gx_len = g_size * nsp_per_block;
-    extern __shared__ double g[];
     double *gx = g + sp_id;
     double *gy = g + gx_len + sp_id;
     double *gz = g + gx_len * 2 + sp_id;
@@ -648,12 +667,12 @@ void int1e_ipkin_kernel(double *out, PBCIntEnvVars envs, int *bas_ij_idx,
         if (pair_ij < shl_pair1) {
             int *ao_loc = envs.ao_loc;
             int nbas = envs.cell0_nbas;
-            size_t nao2 = naoi * naoj;
+            size_t nao2 = (size_t)naoi * naoj;
             int cell_id = jsh / nbas;
             int jshp = jsh % nbas;
             int i0 = ao_loc[ish];
             int j0 = ao_loc[jshp];
-            double *outx = out + cell_id*nao2*3 + i0 * naoj + j0 - ij_offset;
+            double *outx = out + cell_id*nao2*3 + (size_t)i0 * naoj + j0 - ij_offset;
             double *outy = outx + nao2;
             double *outz = outx + nao2 * 2;
             int nfi = c_nf[li];
@@ -678,8 +697,7 @@ void ovlp_derivatives_kernel(double *grad, double *sigma, double *dm, PBCIntEnvV
                              int *shl_pair_offsets, int *bas_ij_idx,
                              int *gout_stride_lookup)
 {
-    int sp_block_id = blockIdx.x;
-    int thread_id = threadIdx.x;
+    KERNEL_SETUP();
     int *bas = envs.bas;
     int cell0_nbas = envs.cell0_nbas;
     int nbas = envs.cell0_nbas * envs.bvk_ncells;
@@ -687,9 +705,6 @@ void ovlp_derivatives_kernel(double *grad, double *sigma, double *dm, PBCIntEnvV
     int nao = ao_loc[cell0_nbas];
     double *env = envs.env;
     double *img_coords = envs.img_coords;
-    __shared__ int shl_pair0, shl_pair1;
-    __shared__ int li, lj, iprim, jprim;
-    __shared__ int gout_stride, nsp_per_block;
     if (thread_id == 0) {
         shl_pair0 = shl_pair_offsets[sp_block_id];
         shl_pair1 = shl_pair_offsets[sp_block_id+1];
@@ -709,7 +724,6 @@ void ovlp_derivatives_kernel(double *grad, double *sigma, double *dm, PBCIntEnvV
 
     int g_size = (li + 2) * (lj + 1);
     int gx_len = g_size * nsp_per_block;
-    extern __shared__ double g[];
     double *gx = g + sp_id;
     double *gy = g + gx_len + sp_id;
     double *gz = g + gx_len * 2 + sp_id;
@@ -875,8 +889,7 @@ void kin_derivatives_kernel(double *grad, double *sigma, double *dm, PBCIntEnvVa
                             int *shl_pair_offsets, int *bas_ij_idx,
                             int *gout_stride_lookup)
 {
-    int sp_block_id = blockIdx.x;
-    int thread_id = threadIdx.x;
+    KERNEL_SETUP();
     int *bas = envs.bas;
     int cell0_nbas = envs.cell0_nbas;
     int nbas = envs.cell0_nbas * envs.bvk_ncells;
@@ -884,9 +897,6 @@ void kin_derivatives_kernel(double *grad, double *sigma, double *dm, PBCIntEnvVa
     int nao = ao_loc[cell0_nbas];
     double *env = envs.env;
     double *img_coords = envs.img_coords;
-    __shared__ int shl_pair0, shl_pair1;
-    __shared__ int li, lj, iprim, jprim;
-    __shared__ int gout_stride, nsp_per_block;
     if (thread_id == 0) {
         shl_pair0 = shl_pair_offsets[sp_block_id];
         shl_pair1 = shl_pair_offsets[sp_block_id+1];
@@ -906,7 +916,6 @@ void kin_derivatives_kernel(double *grad, double *sigma, double *dm, PBCIntEnvVa
 
     int g_size = (li + 4) * (lj + 1);
     int gx_len = g_size * nsp_per_block;
-    extern __shared__ double g[];
     double *gx = g + sp_id;
     double *gy = g + gx_len + sp_id;
     double *gz = g + gx_len * 2 + sp_id;
@@ -1095,7 +1104,8 @@ void ovlp_mask_estimation_kernel(int8_t *ovlp_mask, float *exps, float *log_coef
                                  PBCIntEnvVars envs, int hermi, float log_cutoff,
                                  double *bvkmesh_Ls, int ish0, int ish1, int jsh0, int jsh1)
 {
-    size_t pair_ij = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    setup_context();
+    size_t pair_ij = global_x;
     int nish = ish1 - ish0;
     int njsh = jsh1 - jsh0;
     if (pair_ij >= (size_t)nish * njsh * envs.bvk_ncells) {
@@ -1167,77 +1177,59 @@ extern "C" {
 int PBCint1e_ovlp(double *out, PBCIntEnvVars *envs, int shm_size,
                   int nbatches_shl_pair, int *bas_ij_idx,
                   int *shl_pair_offsets, int *gout_stride_lookup,
-                  int naoi, int naoj, size_t ij_offset)
+                  int naoi, int naoj, size_t ij_offset, cudaStream_t stream)
 {
     cudaFuncSetAttribute(int1e_ovlp_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
-    int1e_ovlp_kernel<<<nbatches_shl_pair, THREADS, shm_size>>>(
-            out, *envs, bas_ij_idx, shl_pair_offsets, gout_stride_lookup,
+    LAUNCH_OVERLAP_KERNEL(int1e_ovlp_kernel, nbatches_shl_pair, out,
+            bas_ij_idx, shl_pair_offsets, gout_stride_lookup,
             naoi, naoj, ij_offset);
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        fprintf(stderr, "CUDA Error in int1e_ovlp kernel: %s\n", cudaGetErrorString(err));
-        return 1;
-    }
     return 0;
 }
 
 int PBCint1e_kin(double *out, PBCIntEnvVars *envs, int shm_size,
                  int nbatches_shl_pair, int *bas_ij_idx,
                  int *shl_pair_offsets, int *gout_stride_lookup,
-                 int naoi, int naoj, size_t ij_offset)
+                  int naoi, int naoj, size_t ij_offset, cudaStream_t stream)
 {
     cudaFuncSetAttribute(int1e_kin_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
-    int1e_kin_kernel<<<nbatches_shl_pair, THREADS, shm_size>>>(
-            out, *envs, bas_ij_idx, shl_pair_offsets, gout_stride_lookup,
+    LAUNCH_OVERLAP_KERNEL(int1e_kin_kernel, nbatches_shl_pair, out,
+            bas_ij_idx, shl_pair_offsets, gout_stride_lookup,
             naoi, naoj, ij_offset);
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        fprintf(stderr, "CUDA Error in int1e_ovlp kernel: %s\n", cudaGetErrorString(err));
-        return 1;
-    }
     return 0;
 }
 
 int PBCint1e_ipovlp(double *out, PBCIntEnvVars *envs, int shm_size,
                     int nbatches_shl_pair, int *bas_ij_idx,
                     int *shl_pair_offsets, int *gout_stride_lookup,
-                    int naoi, int naoj, size_t ij_offset)
+                  int naoi, int naoj, size_t ij_offset, cudaStream_t stream)
 {
     cudaFuncSetAttribute(int1e_ipovlp_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
-    int1e_ipovlp_kernel<<<nbatches_shl_pair, THREADS, shm_size>>>(
-            out, *envs, bas_ij_idx, shl_pair_offsets, gout_stride_lookup,
+    LAUNCH_OVERLAP_KERNEL(int1e_ipovlp_kernel, nbatches_shl_pair, out,
+            bas_ij_idx, shl_pair_offsets, gout_stride_lookup,
             naoi, naoj, ij_offset);
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        fprintf(stderr, "CUDA Error in int1e_ipovlp kernel: %s\n", cudaGetErrorString(err));
-        return 1;
-    }
     return 0;
 }
 
 int PBCint1e_ipkin(double *out, PBCIntEnvVars *envs, int shm_size,
                    int nbatches_shl_pair, int *bas_ij_idx,
                    int *shl_pair_offsets, int *gout_stride_lookup,
-                   int naoi, int naoj, size_t ij_offset)
+                  int naoi, int naoj, size_t ij_offset, cudaStream_t stream)
 {
     cudaFuncSetAttribute(int1e_ipkin_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
-    int1e_ipkin_kernel<<<nbatches_shl_pair, THREADS, shm_size>>>(
-            out, *envs, bas_ij_idx, shl_pair_offsets, gout_stride_lookup,
+    LAUNCH_OVERLAP_KERNEL(int1e_ipkin_kernel, nbatches_shl_pair, out,
+            bas_ij_idx, shl_pair_offsets, gout_stride_lookup,
             naoi, naoj, ij_offset);
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        fprintf(stderr, "CUDA Error in int1e_ipkin kernel: %s\n", cudaGetErrorString(err));
-        return 1;
-    }
     return 0;
 }
 
 int PBCovlp_derivatives(double *grad, double *sigma, double *dm,
                         PBCIntEnvVars *envs, int shm_size, int nbatches_shl_pair,
-                        int *shl_pair_offsets, int *bas_ij_idx, int *gout_stride_lookup)
+                        int *shl_pair_offsets, int *bas_ij_idx, int *gout_stride_lookup, cudaStream_t stream)
 {
     cudaFuncSetAttribute(ovlp_derivatives_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
-    ovlp_derivatives_kernel<<<nbatches_shl_pair, THREADS, shm_size>>>(
+    auto blocks = make_grid(nbatches_shl_pair);
+    auto threads = make_block(THREADS);
+    LAUNCH_KERNEL( ovlp_derivatives_kernel, blocks, threads, shm_size, stream,
             grad, sigma, dm, *envs, shl_pair_offsets, bas_ij_idx, gout_stride_lookup);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -1249,10 +1241,12 @@ int PBCovlp_derivatives(double *grad, double *sigma, double *dm,
 
 int PBCkin_derivatives(double *grad, double *sigma, double *dm,
                        PBCIntEnvVars *envs, int shm_size, int nbatches_shl_pair,
-                       int *shl_pair_offsets, int *bas_ij_idx, int *gout_stride_lookup)
+                        int *shl_pair_offsets, int *bas_ij_idx, int *gout_stride_lookup, cudaStream_t stream)
 {
     cudaFuncSetAttribute(kin_derivatives_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
-    kin_derivatives_kernel<<<nbatches_shl_pair, THREADS, shm_size>>>(
+    auto blocks = make_grid(nbatches_shl_pair);
+    auto threads = make_block(THREADS);
+    LAUNCH_KERNEL( kin_derivatives_kernel, blocks, threads, shm_size, stream,
             grad, sigma, dm, *envs, shl_pair_offsets, bas_ij_idx, gout_stride_lookup);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -1264,7 +1258,7 @@ int PBCkin_derivatives(double *grad, double *sigma, double *dm,
 
 void PBCovlp_mask_estimation(int8_t *ovlp_mask, float *exps, float *log_coeff,
                              PBCIntEnvVars *envs, int hermi, float log_cutoff,
-                             double *bvkmesh_Ls, int *shls_slice)
+                             double *bvkmesh_Ls, int *shls_slice, cudaStream_t stream)
 {
     int ish0 = shls_slice[0];
     int ish1 = shls_slice[1];
@@ -1275,7 +1269,9 @@ void PBCovlp_mask_estimation(int8_t *ovlp_mask, float *exps, float *log_coeff,
     size_t njsh = jsh1 - jsh0;
     size_t npairs = nish * ncells * njsh;
     int nbatches = (npairs + 255) / 256;
-    ovlp_mask_estimation_kernel<<<nbatches, 256>>>(
+    auto blocks = make_grid(nbatches);
+    auto threads = make_block(256);
+    LAUNCH_KERNEL( ovlp_mask_estimation_kernel, blocks, threads, 0, stream,
             ovlp_mask, exps, log_coeff, *envs, hermi, log_cutoff, bvkmesh_Ls,
             ish0, ish1, jsh0, jsh1);
 }

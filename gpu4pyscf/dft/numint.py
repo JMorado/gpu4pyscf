@@ -105,7 +105,6 @@ def eval_ao(mol, coords, deriv=0, shls_slice=None, nao_slice=None, ao_loc_slice=
     out = ndarray((comp, nao_slice, ngrids), buffer=out)
 
     err = libgdft.GDFTeval_gto(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(out.data.ptr, ctypes.c_void_p),
         ctypes.c_int(deriv), ctypes.c_int(_sorted_mol.cart),
         ctypes.cast(coords.data.ptr, ctypes.c_void_p), ctypes.c_int(ngrids),
@@ -115,7 +114,8 @@ def eval_ao(mol, coords, deriv=0, shls_slice=None, nao_slice=None, ao_loc_slice=
         ctr_offsets.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(nctr),
         ctr_offsets_slice.ctypes.data_as(ctypes.c_void_p),
         _sorted_mol._bas.ctypes.data_as(ctypes.c_void_p),
-        ctypes.byref(opt.envs_cache))
+        ctypes.byref(opt.envs_cache),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
 
     if err != 0:
         raise RuntimeError('CUDA Error in evaluating AO')
@@ -360,6 +360,7 @@ def _vv10nlc(rho_drho, coords, weights, nlc_pars):
     coords = cupy.ascontiguousarray(coords[rho_nonzero_mask])
     weights = weights[rho_nonzero_mask]
     ngrids = coords.shape[0]
+    assert ngrids > 0
 
     nabla_rho_i = rho_drho[1:4, rho_nonzero_mask]
     gamma_i = batched_vec_norm2(nabla_rho_i.T)
@@ -370,7 +371,6 @@ def _vv10nlc(rho_drho, coords, weights, nlc_pars):
     domega_dgamma_i = cupy.empty(ngrids)
     stream = cupy.cuda.get_current_stream()
     err = libgdft.VXC_vv10nlc_fock_eval_omega_derivative(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(omega_i.data.ptr, ctypes.c_void_p),
         ctypes.cast(domega_drho_i.data.ptr, ctypes.c_void_p),
         ctypes.cast(domega_dgamma_i.data.ptr, ctypes.c_void_p),
@@ -378,6 +378,7 @@ def _vv10nlc(rho_drho, coords, weights, nlc_pars):
         ctypes.cast(gamma_i.data.ptr, ctypes.c_void_p),
         ctypes.c_double(C_in_omega),
         ctypes.c_int(ngrids),
+        ctypes.cast(stream.ptr, ctypes.c_void_p),
     )
     if err != 0:
         raise RuntimeError('CUDA Error in vv10 Fock kernel')
@@ -389,9 +390,7 @@ def _vv10nlc(rho_drho, coords, weights, nlc_pars):
     U_i = cupy.empty(ngrids)
     W_i = cupy.empty(ngrids)
     E_i = cupy.empty(ngrids)
-    stream = cupy.cuda.get_current_stream()
     err = libgdft.VXC_vv10nlc_fock_eval_UWE(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(U_i.data.ptr, ctypes.c_void_p),
         ctypes.cast(W_i.data.ptr, ctypes.c_void_p),
         ctypes.cast(E_i.data.ptr, ctypes.c_void_p),
@@ -400,6 +399,7 @@ def _vv10nlc(rho_drho, coords, weights, nlc_pars):
         ctypes.cast(omega_i.data.ptr, ctypes.c_void_p),
         ctypes.cast(kappa_i.data.ptr, ctypes.c_void_p),
         ctypes.c_int(ngrids),
+        ctypes.cast(stream.ptr, ctypes.c_void_p),
     )
     if err != 0:
         raise RuntimeError('CUDA Error in vv10 Fock kernel')
@@ -905,11 +905,11 @@ def _nr_uks_task(ni, mol, grids, xc_code, dms, mo_coeff, mo_occ,
                 t0 = log.init_timer()
                 if mo_coeff is None:
                     dm_mask = dm_mask_buf[:nao_sub**2].reshape(nao_sub,nao_sub)
-                    dm_mask = take_last2d(dma, idx, out=dm_mask)
+                    dm_mask = take_last2d(dma[i], idx, out=dm_mask)
                     rho_tot[0, i, :, p0:p1] = eval_rho(_sorted_mol, ao_mask, dm_mask,
                                      xctype=xctype, hermi=hermi,
                                      with_lapl=with_lapl, buf=buf)
-                    dm_mask = take_last2d(dmb, idx, out=dm_mask)
+                    dm_mask = take_last2d(dmb[i], idx, out=dm_mask)
                     rho_tot[1, i, :, p0:p1] = eval_rho(_sorted_mol, ao_mask, dm_mask,
                                      xctype=xctype, hermi=hermi,
                                      with_lapl=with_lapl, buf=buf)
@@ -1821,8 +1821,13 @@ def eval_xc_eff(ni, xc_code, rho, deriv=1, omega=None, xctype=None,
                 out[m] = cupy.zeros([2,1]*m + [ngrids])
         return out
 
-    # Fall back to the libxc library provided by PySCF, evaluate xc on CPUs
-    if not all(x.on_gpu for x, w in xcfuns):
+    # Fall back to the libxc library provided by PySCF, evaluate xc on CPUs.
+    # Either the functional has no device implementation, or the requested
+    # derivative order is beyond what the device library supports (the SYCL
+    # ExchCXX shim stops at fxc; CUDA libxc reports no limit).
+    max_deriv = libxc.MAX_DERIV_ORDER
+    if (not all(x.on_gpu for x, w in xcfuns)
+            or (max_deriv is not None and deriv > max_deriv)):
         ni_cpu = ni.to_cpu()
         ret = ni_cpu.eval_xc_eff(xc_code, rho.get(), deriv, omega=omega, xctype=xctype)
         for i in range(deriv+1):
@@ -1954,7 +1959,6 @@ def _sparse_index(mol, coords, l_ctr_offsets, ao_loc, opt=None):
     coords = cupy.asarray(coords, order='F')
 
     libgdft.GDFTscreen_index_legacy(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(non0shl_mask.data.ptr, ctypes.c_void_p),
         ctypes.c_double(cutoff),
         ctypes.cast(coords.data.ptr, ctypes.c_void_p),
@@ -1962,7 +1966,8 @@ def _sparse_index(mol, coords, l_ctr_offsets, ao_loc, opt=None):
         l_ctr_offsets.ctypes.data_as(ctypes.c_void_p),
         ctypes.c_int(nctr),
         mol._bas.ctypes.data_as(ctypes.c_void_p),
-        ctypes.byref(opt.envs_cache))
+        ctypes.byref(opt.envs_cache),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
     non0shl_mask = non0shl_mask.get()
 
     # offset of contraction pattern, used in eval_ao
@@ -2006,7 +2011,8 @@ def _sparse_index(mol, coords, l_ctr_offsets, ao_loc, opt=None):
     return pad, idx, non0shl_idx, ctr_offsets_slice, ao_loc_slice
 
 def _block_loop(ni, mol, grids, nao=None, deriv=0, max_memory=2000,
-                non0tab=None, blksize=None, buf=None, extra=0, grid_range=None):
+                non0tab=None, blksize=None, buf=None, extra=0, grid_range=None,
+                strict_grid_order=True):
     '''
     Generator loops over grids block-by-block.
     Kwargs:
@@ -2016,6 +2022,8 @@ def _block_loop(ni, mol, grids, nao=None, deriv=0, max_memory=2000,
         blksize: if not given, it will be estimated with avail GPU memory.
         buf: dummy argument for compatibility with PySCF
         grid_range: loop [grid_start, grid_end] in grids only. Both values has to be multiple of MIN_BLK_SIZE.
+        strict_grid_order: retained for callers such as Skala; grid order is
+            now always preserved, including blocks with no active AOs.
     '''
     log = logger.new_logger(mol)
     if grids.coords is None:
@@ -2311,11 +2319,11 @@ def _contract_rho(bra, ket, rho=None):
         assert bra.shape == ket.shape
         stream = cupy.cuda.get_current_stream()
         err = libgdft.GDFTcontract_rho(
-            ctypes.cast(stream.ptr, ctypes.c_void_p),
             ctypes.cast(rho.data.ptr, ctypes.c_void_p),
             ctypes.cast(bra.data.ptr, ctypes.c_void_p),
             ctypes.cast(ket.data.ptr, ctypes.c_void_p),
-            ctypes.c_int(ngrids), ctypes.c_int(nao))
+            ctypes.c_int(ngrids), ctypes.c_int(nao),
+            ctypes.cast(stream.ptr, ctypes.c_void_p))
         if err != 0:
             raise RuntimeError('CUDA Error')
     else:
@@ -2336,11 +2344,11 @@ def _contract_rho1(bra, ket, rho=None):
     for i in range(nvar):
         stream = cupy.cuda.get_current_stream()
         err = libgdft.GDFTcontract_rho(
-            ctypes.cast(stream.ptr, ctypes.c_void_p),
             ctypes.cast(rho[i].data.ptr, ctypes.c_void_p),
             ctypes.cast(bra[i].data.ptr, ctypes.c_void_p),
             ctypes.cast(ket.data.ptr, ctypes.c_void_p),
-            ctypes.c_int(ngrids), ctypes.c_int(nao))
+            ctypes.c_int(ngrids), ctypes.c_int(nao),
+            ctypes.cast(stream.ptr, ctypes.c_void_p))
         if err != 0:
             raise RuntimeError('CUDA Error')
     return rho
@@ -2353,11 +2361,11 @@ def _contract_rho_gga(bra, ket, rho=None):
     rho = ndarray([4,ngrids], buffer=rho)
     stream = cupy.cuda.get_current_stream()
     err = libgdft.GDFTcontract_rho_gga(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(rho.data.ptr, ctypes.c_void_p),
         ctypes.cast(bra.data.ptr, ctypes.c_void_p),
         ctypes.cast(ket.data.ptr, ctypes.c_void_p),
-        ctypes.c_int(ngrids), ctypes.c_int(nao))
+        ctypes.c_int(ngrids), ctypes.c_int(nao),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
     if err != 0:
         raise RuntimeError('CUDA Error')
     return rho
@@ -2370,11 +2378,11 @@ def _contract_rho_mgga(bra, ket, rho=None):
     rho = ndarray([5,ngrids], buffer=rho)
     stream = cupy.cuda.get_current_stream()
     err = libgdft.GDFTcontract_rho_mgga(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(rho.data.ptr, ctypes.c_void_p),
         ctypes.cast(bra.data.ptr, ctypes.c_void_p),
         ctypes.cast(ket.data.ptr, ctypes.c_void_p),
-        ctypes.c_int(ngrids), ctypes.c_int(nao))
+        ctypes.c_int(ngrids), ctypes.c_int(nao),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
     if err != 0:
         raise RuntimeError('CUDA Error')
     return rho
@@ -2404,7 +2412,8 @@ def _dot_ao_dm_sparse(ao, dm, nbins, screen_index, pair_mask, ao_loc,
         l_bas_offsets.ctypes.data_as(ctypes.c_void_p),
         screen_index.ctypes.data_as(ctypes.c_void_p),
         pair_mask.ctypes.data_as(ctypes.c_void_p),
-        ao_loc.ctypes.data_as(ctypes.c_void_p))
+        ao_loc.ctypes.data_as(ctypes.c_void_p),
+        ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
     if err != 0:
         raise RuntimeError('CUDA Error')
     return out
@@ -2427,7 +2436,8 @@ def _dot_ao_ao_sparse(bra, ket, wv, nbins, screen_index, ao_loc,
             bas_pairs_locs.ctypes.data_as(ctypes.c_void_p),
             bas_pair2shls.ctypes.data_as(ctypes.c_void_p),
             screen_index.ctypes.data_as(ctypes.c_void_p),
-            ao_loc.ctypes.data_as(ctypes.c_void_p))
+            ao_loc.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
     else:
         err = libgdft.GDFTdot_aow_ao_sparse(
             ctypes.cast(out.data.ptr, ctypes.c_void_p),
@@ -2439,7 +2449,8 @@ def _dot_ao_ao_sparse(bra, ket, wv, nbins, screen_index, ao_loc,
             bas_pairs_locs.ctypes.data_as(ctypes.c_void_p),
             bas_pair2shls.ctypes.data_as(ctypes.c_void_p),
             screen_index.ctypes.data_as(ctypes.c_void_p),
-            ao_loc.ctypes.data_as(ctypes.c_void_p))
+            ao_loc.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
 
     if err != 0:
         raise RuntimeError('CUDA Error')
@@ -2480,7 +2491,8 @@ def _scale_ao(ao, wv, out=None):
         ctypes.cast(ao.data.ptr, ctypes.c_void_p),
         ctypes.cast(wv.data.ptr, ctypes.c_void_p),
         ctypes.c_int(ngrids), ctypes.c_int(nao), ctypes.c_int(nvar),
-        ctypes.c_int(is_real))
+        ctypes.c_int(is_real),
+        ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
     if err != 0:
         raise RuntimeError('GDFTscale_ao failed')
     return out

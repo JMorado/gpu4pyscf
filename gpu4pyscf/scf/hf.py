@@ -32,7 +32,7 @@ from gpu4pyscf.lib.cupy_helper import (
     eigh, tag_array, return_cupy_array, cond, asarray, get_avail_mem,
     block_diag, sandwich_dot, stack_with_padding)
 from gpu4pyscf.scf import diis, jk, j_engine
-from . import dispersion
+from . import dispersion, gcp
 from gpu4pyscf.scf.smearing import smearing
 from gpu4pyscf import __config__
 
@@ -179,7 +179,7 @@ def get_fock(mf, h1e=None, s1e=None, vhf=None, dm=None, cycle=-1, diis=None,
     if damp_factor is not None and 0 <= cycle < diis_start_cycle-1 and fock_last is not None:
         f = damping(f, fock_last, damp_factor)
     if diis is not None and cycle >= diis_start_cycle:
-        f = diis.update(s1e, dm, f)
+        f = diis.update(s1e, dm, f, mf, h1e, vhf, f_prev=fock_last)
 
     if level_shift_factor is None:
         level_shift_factor = mf.level_shift
@@ -260,6 +260,7 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
         mf_diis = mf.DIIS(mf, mf.diis_file)
         mf_diis.space = mf.diis_space
         mf_diis.rollback = mf.diis_space_rollback
+        mf_diis.damp = mf.diis_damp
         # CDIIS just require a C that's orthonormal (C.T@S@C==I), and X satisfies that.
         if isinstance(x_orth, list): # k point
             mf_diis.Corth = stack_with_padding(x_orth)
@@ -285,7 +286,8 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
         fock = mf.get_fock(h1e, s1e, vhf, dm, cycle, mf_diis, fock_last=fock_last)
         t1 = log.timer_debug1('DIIS', *t0)
         mo_energy, mo_coeff = mf.eig(fock, s1e, x=x_orth)
-        if mf.damp is not None:
+        if (mf.damp is not None or
+                (mf_diis is not None and abs(getattr(mf_diis, 'damp', 0) or 0) >= 1e-6)):
             fock_last = fock
         fock = None
         t1 = log.timer_debug1('eig', *t1)
@@ -306,6 +308,11 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
         log.info('cycle= %d E= %.15g  delta_E= %4.3g  |g|= %4.3g  |ddm|= %4.3g',
                  cycle+1, e_tot, e_tot-last_hf_e, norm_gorb, norm_ddm)
 
+        if callable(mf.check_convergence):
+            scf_conv = mf.check_convergence(locals())
+        elif abs(e_tot-last_hf_e) < conv_tol and norm_gorb < conv_tol_grad:
+            scf_conv = True
+
         if dump_chk:
             mf.dump_chk({
                 'mol': mol,
@@ -318,9 +325,7 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
         if callable(callback):
             callback(locals())
 
-        e_diff = abs(e_tot-last_hf_e)
-        if(e_diff < conv_tol and norm_gorb < conv_tol_grad):
-            scf_conv = True
+        if scf_conv:
             break
     else:
         log.warn("SCF failed to converge")
@@ -342,11 +347,14 @@ def _kernel(mf, conv_tol=1e-10, conv_tol_grad=None,
 
         conv_tol = conv_tol * 10
         conv_tol_grad = conv_tol_grad * 3
-        if abs(e_tot-last_hf_e) < conv_tol or norm_gorb < conv_tol_grad:
+        if callable(mf.check_convergence):
+            scf_conv = mf.check_convergence(locals())
+        elif abs(e_tot-last_hf_e) < conv_tol or norm_gorb < conv_tol_grad:
             scf_conv = True
         else:
-            log.warn("Level-shifted SCF extra cycle failed to converge")
             scf_conv = False
+        if not scf_conv:
+            log.warn("Level-shifted SCF extra cycle failed to converge")
         logger.info(mf, 'Extra cycle  E= %.15g  delta_E= %4.3g  |g|= %4.3g  |ddm|= %4.3g',
                     e_tot, e_tot-last_hf_e, norm_gorb, norm_ddm)
         if dump_chk:
@@ -371,6 +379,13 @@ def energy_tot(mf, dm=None, h1e=None, vhf=None):
             e_disp = mf.get_dispersion()
             mf.scf_summary['dispersion'] = e_disp
             e_tot += e_disp
+    if mf.do_gcp():
+        if 'gcp' in mf.scf_summary:
+            e_tot += mf.scf_summary['gcp']
+        else:
+            e_gcp = mf.get_gcp()
+            mf.scf_summary['gcp'] = e_gcp
+            e_tot += e_gcp
     mf.scf_summary['nuc'] = nuc.real
     if isinstance(e_tot, cupy.ndarray):
         e_tot = e_tot.get()
@@ -1232,6 +1247,8 @@ class SCF(pyscf_lib.StreamObject):
     check_convergence        = None
     do_disp                  = dispersion.check_disp
     get_dispersion           = dispersion.get_dispersion
+    do_gcp                   = gcp.check_gcp
+    get_gcp                  = gcp.get_gcp
     kernel = scf             = scf
     as_scanner               = hf_cpu.SCF.as_scanner
     _finalize                = hf_cpu.SCF._finalize
@@ -1524,10 +1541,11 @@ class SCF(pyscf_lib.StreamObject):
         if omega is None:
             omega = mol.omega
         jopt = self._opt_jengine.get(omega)
-        if jopt is None:
-            jopt = j_engine._VHFOpt(mol, self.direct_scf_tol).build()
-            self._opt_jengine[omega] = jopt
-        vj = j_engine.get_j(mol, dm, hermi, jopt)
+        with mol.with_range_coulomb(omega):
+            if jopt is None:
+                jopt = j_engine._VHFOpt(mol, self.direct_scf_tol).build()
+                self._opt_jengine[omega] = jopt
+            vj = j_engine.get_j(mol, dm, hermi, jopt)
         if not isinstance(dm, cupy.ndarray):
             vj = vj.get()
         return vj

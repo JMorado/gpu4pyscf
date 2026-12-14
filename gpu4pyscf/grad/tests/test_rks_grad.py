@@ -63,8 +63,13 @@ def _check_grad(mol, grid_response=False, xc='B3LYP', disp=None, tol=1e-9):
 
     cpu_gradient = gpu_gradient.to_cpu()
     g_cpu = cpu_gradient.kernel()
-    print('|| CPU - GPU ||:', cupy.linalg.norm(g_cpu - g_gpu))
-    assert(cupy.linalg.norm(g_cpu - g_gpu) < tol)
+
+    # Final host-side check: ensure the GPU result is a numpy array
+    # (cupy.asnumpy is a no-op for host arrays, a D2H copy for device
+    # arrays) and do the norm/tol math in numpy.
+    g_gpu = cupy.asnumpy(g_gpu)
+    print('|| CPU - GPU ||:', numpy.linalg.norm(g_cpu - g_gpu))
+    assert(numpy.linalg.norm(g_cpu - g_gpu) < tol)
 
 class KnownValues(unittest.TestCase):
 
@@ -379,6 +384,20 @@ class KnownValues(unittest.TestCase):
         numpy.testing.assert_allclose(actual, default, atol=1e-10, rtol=0)
         reference = mf_cpu.nuc_grad_method().set(grid_response=False).kernel()
         numpy.testing.assert_allclose(actual, reference, atol=1e-6, rtol=0)
+
+    @unittest.skipIf(dftd3 is None or dftd4 is None, "requires the dftd3 and dftd4 libraries")
+    def test_dispersion_ghost_atoms(self):
+        mol = pyscf.M(atom='ghost-H 2 0 0; O 0 0 0; X-H 0 2 0; H 0 0 1; H 0 1 0', verbose=0)
+        real_mol = pyscf.M(atom='O 0 0 0; H 0 0 1; H 0 1 0', verbose=0)
+        mf = mol.RKS(xc='pbe').to_gpu()
+        real_mf = real_mol.RKS(xc='pbe').to_gpu()
+        atom_idx = [1,3,4]
+        for version in ['d3bj', 'd4']:
+            with self.subTest(version=version):
+                mf.disp = real_mf.disp = version
+                expected = numpy.zeros([5,3])
+                expected[atom_idx] = real_mf.nuc_grad_method().get_dispersion()
+                numpy.testing.assert_allclose(mf.nuc_grad_method().get_dispersion(), expected, atol=1e-12, rtol=0)
 
 
 if __name__ == "__main__":

@@ -17,15 +17,12 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include <cuda.h>
-#include <cuda_runtime.h>
 #include "gvhf-rys/vhf.cuh"
 #include "constant_objects.cuh"
 #include "cartesian.cuh"
 #include "utils.cuh"
 
 #define TILE            4
-#define WARP_SIZE       32
 #define THREADS         64
 
 template <int LI, int LJ, int SLICE_SIZE_I, int SLICE_SIZE_J, bool is_non_orthogonal>
@@ -39,7 +36,7 @@ void eval_tau_kernel(double *density, double *tau, double *dm, PBCIntEnvVars env
                      int mesh_a, int mesh_b, int mesh_c, double negligible)
 {
     constexpr int threads = THREADS;
-    constexpr int WARPS = THREADS / WARP_SIZE;
+    constexpr int WARPS = THREADS / MGRID_SUBGROUP_SIZE;
     int thread_id = threadIdx.x;
     int tile_id0 = blockIdx.x * tiles_per_block;
     __shared__ int a_upper, b_upper, c_upper;
@@ -78,8 +75,8 @@ for (int tile_id = tile_id0; tile_id < min(tile_id0+tiles_per_block, ntiles); ti
         c_upper = min(c_start + TILE, mesh_c) - c_start;
     }
 
-    int lane = thread_id % WARP_SIZE;
-    int warp = thread_id / WARP_SIZE;
+    int lane = thread_id % MGRID_SUBGROUP_SIZE;
+    int warp = thread_id / MGRID_SUBGROUP_SIZE;
     for (int n = thread_id; n < TILE*TILE*TILE*WARPS; n += threads) {
         rho_value[n] = 0;
         tau_value[n] = 0;
@@ -269,9 +266,9 @@ for (int tile_id = tile_id0; tile_id < min(tile_id0+tiles_per_block, ntiles); ti
                             rho *= gaussian_xyz;
                             val *= gaussian_xyz;
                         }
-                        for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
-                            rho += __shfl_down_sync(0xffffffff, rho, offset);
-                            val += __shfl_down_sync(0xffffffff, val, offset);
+                        for (int offset = MGRID_SUBGROUP_SIZE/2; offset > 0; offset >>= 1) {
+                            rho += __shfl_down_sync(MGRID_FULL_MASK, rho, offset, MGRID_SUBGROUP_SIZE);
+                            val += __shfl_down_sync(MGRID_FULL_MASK, val, offset, MGRID_SUBGROUP_SIZE);
                         }
                         if (lane == 0) {
                             int abc_index = a_index * TILE*TILE + b_index*TILE + c_index;
@@ -325,7 +322,7 @@ for (int tile_id = tile_id0; tile_id < min(tile_id0+tiles_per_block, ntiles); ti
 extern "C" {
 #define eval_tau_kernel_case(li, lj, slice_i, slice_j, non_orth) \
     case (li * LMAX1 + lj): \
-        eval_tau_kernel<li,lj,slice_i,slice_j,non_orth><<<block_grid, THREADS>>>( \
+        eval_tau_kernel<li,lj,slice_i,slice_j,non_orth><<<block_grid, THREADS, 0, stream>>>(\
             density, tau, dm, *envs, supmol_img_coords, factor, \
             shl_pair_offsets, dressed_bas_ij_idx, \
             grid_tile_index, n_contributing_tiles, tiles_per_block, \
@@ -338,7 +335,7 @@ int evaluate_tau(double *density, double *tau, double *dm, PBCIntEnvVars *envs,
                  int i_angular, int j_angular, int tiles_per_block,
                  int *shl_pair_offsets, int64_t *dressed_bas_ij_idx,
                  int *grid_tile_index, int n_contributing_tiles, int *mesh,
-                 double factor, double negligible)
+                 double factor, double negligible, cudaStream_t stream)
 {
     int mesh_a = mesh[0];
     int mesh_b = mesh[1];

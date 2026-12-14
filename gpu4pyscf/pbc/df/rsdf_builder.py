@@ -27,6 +27,7 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import cupy as cp
+from gpu4pyscf.lib.cusolver import eigh_std, cholesky, LinAlgError
 from cupyx.scipy.linalg import solve_triangular
 from pyscf import lib
 from pyscf.pbc.lib.kpts_helper import is_zero
@@ -36,13 +37,14 @@ from pyscf.pbc.lib.kpts_helper import member
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import (
     contract, get_avail_mem, asarray, sandwich_dot, empty_mapped, ndarray,
-    libcupy_helper)
+    libcupy_helper, zero_fill, mapped_view, transpose_copy)
 from gpu4pyscf.lib import multi_gpu
 from gpu4pyscf.df.int3c2e_bdiv import libvhf_rys
 from gpu4pyscf.pbc.df import ft_ao, int3c2e
 from gpu4pyscf.pbc.df.aft import _get_ZSI, _fake_nuc
-from gpu4pyscf.pbc.lib.kpts_helper import kk_adapted_iter, conj_images_in_bvk_cell
-from gpu4pyscf.pbc.tools.k2gamma import kpts_to_kmesh
+from gpu4pyscf.pbc.lib.kpts_helper import (
+    kpts_to_bvkmesh, kk_adapted_iter, conj_kpts, _normalize_kpts, _get_kmesh,
+    _as_kpts_array)
 from gpu4pyscf.pbc.tools.pbc import get_coulG, _Gv_wrap_around
 from gpu4pyscf.gto.mole import extract_pgto_params, SortedGTO
 from gpu4pyscf.pbc.df.int3c2e import libpbc, SRInt3c2eOpt
@@ -61,11 +63,14 @@ PREFER_ED = True
 
 THREADS = 256
 
-def build_cderi(cell, auxcell, kpts=None, kmesh=None, j_only=False,
+def build_cderi(cell, auxcell, kpts=None, bvkmesh=None, j_only=False,
                 omega=None, linear_dep_threshold=LINEAR_DEP_THR,
                 compress=False, exclude_dd=False, int3c2e_opt=None):
     '''
     Create density fitting integral tensor.
+
+    kpts accepts Cartesian coordinate arrays or KPointSampling. A sampling
+    object retains the k-point axis even for Gamma-only sampling.
 
     This function currently only supports full-range and short-range Coulomb
     potential.
@@ -73,41 +78,34 @@ def build_cderi(cell, auxcell, kpts=None, kmesh=None, j_only=False,
     assert cell.low_dim_ft_type != 'inf_vacuum'
     assert cell.dimension >= 2
 
-    is_gamma_point = kpts is None or is_zero(kpts)
+    kpts, _ = _normalize_kpts(cell, kpts)
+    is_gamma_point = kpts.is_gamma_only()
+    kpts = kpts.kpts
+    if bvkmesh is None:
+        bvkmesh = kpts_to_bvkmesh(cell, kpts, rcut=cell.rcut+10)
+    kmesh, with_gamma_point = _get_kmesh(cell, kpts, bvkmesh)
+    assert kmesh is not None, "A complete MP mesh in cell.make_kpts ordering is required"
+    assert np.prod(kmesh) == len(kpts)
+
     if is_gamma_point:
         cderi, cderip, cderi_idx = compressed_cderi_gamma_point(
             cell, auxcell, omega, linear_dep_threshold, exclude_dd, int3c2e_opt)
-        kpts = np.zeros((1, 3))
-        kmesh = np.array([1, 1, 1])
     elif j_only:
-        # Coulomb integrals can be converged within a smaller bvk cell.
-        if kmesh is None:
-            kmesh = kpts_to_kmesh(cell, kpts)
-        else:
-            assert np.prod(kmesh) == len(kpts)
         cderi, cderip, cderi_idx = compressed_cderi_j_only(
-            cell, auxcell, kmesh, omega, linear_dep_threshold, exclude_dd, int3c2e_opt)
+            cell, auxcell, bvkmesh, omega, linear_dep_threshold, exclude_dd, int3c2e_opt)
     else:
-        # Remote images may contribute to certain k-point mesh, contributing
-        # to the finite-size effects in HFX. For sufficiently large number of
-        # kpts, the truncation radius cell.rcut may cause finite-size errors.
-        # Use a large radius to generate MP kmesh.
-        if kmesh is None:
-            kmesh = kpts_to_kmesh(cell, kpts, rcut=cell.rcut+10, bound_by_supmol=False)
-        else:
-            assert np.prod(kmesh) == len(kpts)
         cderi, cderip, cderi_idx = compressed_cderi_kk(
-            cell, auxcell, kpts, kmesh, omega, linear_dep_threshold, exclude_dd, int3c2e_opt)
+            cell, auxcell, kpts, bvkmesh, omega, linear_dep_threshold, exclude_dd, int3c2e_opt)
     if compress:
         return cderi, cderip, cderi_idx
 
-    kpt_iters = list(kk_adapted_iter(kmesh))
+    kpt_iters = list(kk_adapted_iter(kmesh, with_gamma_point))
     if not (is_gamma_point or j_only):
         assert len(kpt_iters) == len(cderi)
 
     pair_address = cp.asarray(cderi_idx[0], dtype=np.int32)
-    conj_mapping = cp.asarray(conj_images_in_bvk_cell(kmesh), dtype=np.int32)
-    bvkmesh_Ls = cp.asarray(translation_vectors_for_kmesh(cell, kmesh, True))
+    conj_mapping = cp.asarray(conj_kpts(kmesh, with_gamma_point), dtype=np.int32)
+    bvkmesh_Ls = cp.asarray(translation_vectors_for_kmesh(cell, bvkmesh, True))
     expLk = cp.exp(1j*bvkmesh_Ls.dot(cp.asarray(kpts).T))
     nao = cell.nao
     for kp, kp_conj, ki_idx, kj_idx in kpt_iters:
@@ -140,7 +138,7 @@ def _weighted_coulG_kpts(cell, mesh, omega, rsdf_omega, kpts=None):
         Gk = asarray(Gv)
         nkpts = 1
     else:
-        kpts = kpts.reshape(-1, 3)
+        kpts = _as_kpts_array(kpts).reshape(-1, 3)
         Gk = asarray((Gv + kpts[:,None]).reshape(-1, 3))
         # To ensure the symmetry between conjugated k-points, it is important to
         # wrap around the high-freq Gv.
@@ -167,21 +165,20 @@ def cholesky_decomposed_metric(j2c):
     '''Return L for j2c = L L^T'''
     j2c_negative = None
     j2ctag = 'CD'
-    # Cupy cholesky does not check positive-definite, seems returning nan in the
-    # resultant CD matrix silently.
+    # cupy.linalg.cholesky does not check positive-definite: it returns nan
+    # with cuSOLVER and a partial factor with rocSOLVER, silently. cholesky
+    # checks potrf's info instead.
     j2c = cp.asarray(j2c, order='C')
     try:
-        j2c = cp.linalg.cholesky(j2c)
-    except ValueError:
+        j2c = cholesky(j2c)
+    except (ValueError, LinAlgError):
         # dpnp raises LinAlgError (a ValueError) on non-PD input
         raise LinearDepencyError('j2c is not positive definite') from None
-    if cp.isnan(j2c[-1,-1]):
-        raise LinearDepencyError('j2c is not positive definite')
     return j2c, j2c_negative, j2ctag
 
 def eigenvalue_decomposed_metric(j2c, linear_dep_threshold=LINEAR_DEP_THR):
     j2c = cp.asarray(j2c, order='C')
-    w, v = cp.linalg.eigh(j2c)
+    w, v = eigh_std(j2c)
     mask = w > linear_dep_threshold
     # Note this implementation is different to the one in PySCF-2.10. In PySCf,
     # j2c at a wrong k-point is passed to this function. v.conj() is called.
@@ -199,11 +196,12 @@ def eigenvalue_decomposed_metric(j2c, linear_dep_threshold=LINEAR_DEP_THR):
     j2ctag = 'ED'
     return j2c, j2c_negative, j2ctag
 
-def _get_2c2e(auxcell, uniq_kpts, omega, rsdf_omega, bvk_kmesh=None):
+def _get_2c2e(auxcell, uniq_kpts, omega, rsdf_omega, bvkmesh=None):
     # Compute SR Coulomb 2c2e
     if uniq_kpts is not None:
+        uniq_kpts = _as_kpts_array(uniq_kpts)
         assert uniq_kpts.ndim == 2
-    j2c = sr_int2c2e(auxcell, rsdf_omega, kpts=uniq_kpts, bvk_kmesh=bvk_kmesh)
+    j2c = sr_int2c2e(auxcell, rsdf_omega, kpts=uniq_kpts, bvkmesh=bvkmesh)
     j2c = cp.asarray(j2c)
 
     with_long_range = omega < rsdf_omega
@@ -265,7 +263,7 @@ def _get_2c2e(auxcell, uniq_kpts, omega, rsdf_omega, bvk_kmesh=None):
                 auxG = auxG_conj = v = None
     return j2c
 
-def _guess_omega(cell, kmesh=None):
+def _guess_omega(cell, bvkmesh=None):
     '''Guess optimal omega parameter for int3c2e'''
     #cell_exps, cs = extract_pgto_params(cell, 'diffuse')
     #omega = cell_exps.min()**.5
@@ -277,8 +275,8 @@ def _guess_omega(cell, kmesh=None):
     ke_cutoff = estimate_ke_cutoff_for_omega(cell, omega)
     mesh = cell.cutoff_to_mesh(ke_cutoff)
     nGv = np.prod(mesh)
-    if kmesh is None or np.prod(kmesh) == 1:
-        if nGv > 2000:
+    if bvkmesh is None or np.prod(bvkmesh) == 1:
+        if nGv > 2500:
             # Scale ke_cutoff to produce roughly ~3000 Gv points
             ke_cutoff *= (2e3/nGv)**(2./3)
             omega = estimate_omega_for_ke_cutoff(cell, ke_cutoff)
@@ -289,14 +287,38 @@ def _guess_omega(cell, kmesh=None):
             omega = estimate_omega_for_ke_cutoff(cell, ke_cutoff)
     return omega
 
-def _append_dd_cderi(opt, cderi, cd_j2c_cache, omega, recontract, kpts=None):
-    """Recontract real or complex DD integrals in bounded pair/G batches."""
+def _transpose_add(a, out, indices):
+    """out[:,indices] += a.T
+    """
+    assert a.ndim == out.ndim == 2
+    assert a.dtype == out.dtype and a.dtype in (np.float64, np.complex128)
+    assert a.flags.c_contiguous and out.shape[0] == a.shape[1]
+    assert indices.ndim == 1 and indices.size == a.shape[0]
+    assert indices.dtype == np.int32 and indices.flags.c_contiguous
+    if a.size == 0:
+        return out
+    itemsize = a.dtype.itemsize
+    assert out.strides[1] == itemsize and out.strides[0] >= out.shape[1]*itemsize
+    err = libpbc.PBCtranspose_add(
+        ctypes.c_void_p(out.data.ptr), ctypes.c_void_p(a.data.ptr),
+        ctypes.c_void_p(indices.data.ptr), ctypes.c_size_t(out.strides[0] // itemsize),
+        ctypes.c_size_t(a.shape[0]), ctypes.c_size_t(a.shape[1]),
+        ctypes.c_int(a.dtype == np.complex128),
+        ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+    if err:
+        raise RuntimeError('transpose_add kernel failed')
+    return out
+
+
+def _append_dd_cderi(opt, cderi, cd_j2c_cache, omega, recontract_params,
+                     dd_batches, kpts=None):
     dd_ft_opt = opt.dd_ft_opt
     cell = opt.cell
 
     real_output = kpts is None
+    kpts, _ = _normalize_kpts(opt.cell, kpts)
+    kpts = kpts.kpts
     if real_output:
-        kpts = np.zeros((1, 3))
         dtype = np.float64
     else:
         dtype = np.complex128
@@ -313,11 +335,8 @@ def _append_dd_cderi(opt, cderi, cd_j2c_cache, omega, recontract, kpts=None):
     aux_cache_size = len(Gv) * naux_max * np.dtype(np.complex128).itemsize # fourier needs complex128
     cache_auxG = aux_cache_size < mem_free
     reserved = aux_cache_size if cache_auxG else 0
-    batch_size = max(1, (mem_free - reserved) //
-                     (4 * itemsize * naux_max)) # max 25% occupy memory
     eval_ft, pair_offsets = dd_ft_opt.ft_evaluator(
-        batch_size=batch_size, cart=cell.cell.cart,
-        original_ao_order=False)
+        bas_ij_batches=dd_batches)
     max_pair_size = int(np.diff(pair_offsets).max(initial=0))
     if max_pair_size == 0:
         return
@@ -350,9 +369,11 @@ def _append_dd_cderi(opt, cderi, cd_j2c_cache, omega, recontract, kpts=None):
     j3c_buf = cp.empty(j3c_size, dtype=dtype)
     ft_buf = cp.empty(max_pair_size*Gblksize, dtype=np.complex128)
     stream = cp.cuda.get_current_stream()
-    write_buf = empty_mapped(j3c_size, dtype=dtype)
+    on_gpu = isinstance(next(iter(cderi.values())), cp.ndarray)
 
     for (kp, target), coeff, q in zip(cderi.items(), cd_j2c_cache, kpts):
+        if not on_gpu:
+            target = mapped_view(target)
         coulG = get_coulG(cell, k=q, Gv=Gv, omega=-omega, wrap_around=True)
         coulG *= weights
         coeff = asarray(coeff)
@@ -391,22 +412,29 @@ def _append_dd_cderi(opt, cderi, cd_j2c_cache, omega, recontract, kpts=None):
                 if auxG_cache is None:
                     auxG = None
 
-            host_j3c = write_buf[:pair_size*naux].reshape(pair_size, naux)
-            j3c.get(out=host_j3c, stream=stream)
-            stream.synchronize()
-            recontract(-1, target, host_j3c, pair_start=p0)
+            inp_idx, offsets, coef, rows = recontract_params[batch_id]
+            gathered = cp.empty((len(rows), naux), dtype=dtype)
+            int3c2e._recontract_cderi_gpu(
+                gathered, j3c, cp.asarray(inp_idx), cp.asarray(offsets),
+                cp.asarray(coef))
+            _transpose_add(gathered, target, cp.asarray(rows))
+            gathered = None
+
+    if not on_gpu:
+        # Make mapped writes visible before CPU consumers access CDERI.
+        stream.synchronize()
 
 def compressed_cderi_gamma_point(cell, auxcell, omega=None,
                                  linear_dep_threshold=LINEAR_DEP_THR,
                                  exclude_dd=False, int3c2e_opt=None):
-    kmesh = np.array([1, 1, 1])
+    bvkmesh = np.array([1, 1, 1])
     return compressed_cderi_j_only(
-        cell, auxcell, kmesh, omega, linear_dep_threshold, exclude_dd, int3c2e_opt)
+        cell, auxcell, bvkmesh, omega, linear_dep_threshold, exclude_dd, int3c2e_opt)
 
-def compressed_cderi_j_only(cell, auxcell, kmesh, omega=None,
+def compressed_cderi_j_only(cell, auxcell, bvkmesh, omega=None,
                             linear_dep_threshold=LINEAR_DEP_THR,
                             exclude_dd=False, int3c2e_opt=None):
-    assert kmesh is not None
+    assert bvkmesh is not None
     log = logger.new_logger(cell)
     t0 = t1 = log.init_timer()
 
@@ -414,23 +442,27 @@ def compressed_cderi_j_only(cell, auxcell, kmesh, omega=None,
         omega = 0
     else:
         omega = abs(omega)
+    bvk_ncells = int(np.prod(bvkmesh))
     if int3c2e_opt is None:
-        rsdf_omega = max(omega, _guess_omega(cell, kmesh))
+        rsdf_omega = max(omega, _guess_omega(cell, bvkmesh))
+        contraction_group_size = int(
+            (get_avail_mem()*.3 / (bvk_ncells * auxcell.nao * 8 * 3))**.5)
         int3c2e_opt = SRInt3c2eOpt(
-            cell, auxcell, omega=rsdf_omega, bvk_kmesh=kmesh).build(separate_dd=True)
+            cell, auxcell, omega=rsdf_omega, bvkmesh=bvkmesh).build(
+                separate_dd=True, contraction_group_size=contraction_group_size)
 
+    assert int3c2e_opt.pair_symmetry_level == 'recontracted_shell'
     cell = int3c2e_opt.cell
     auxcell = int3c2e_opt.auxcell
     rsdf_omega = int3c2e_opt.omega
     log.debug('omega = %g, rsdf_builder omega = %g', omega, rsdf_omega)
-    bvk_ncells = len(int3c2e_opt.bvkmesh_Ls)
 
     log.debug('Generate auxcell 2c2e integrals. naux=%d', auxcell.nao)
     cd_j2c_cache, negative_metric_size = _precontract_j2c_aux_coeff(
         auxcell, None, omega, rsdf_omega, linear_dep_threshold)
     naux_cart, naux = cd_j2c_cache[0].shape
 
-    is_gamma_point = kmesh is None or np.prod(kmesh) == 1
+    is_gamma_point = bvkmesh is None or bvk_ncells == 1
 
     with_long_range = omega < rsdf_omega
     if with_long_range:
@@ -443,132 +475,153 @@ def compressed_cderi_j_only(cell, auxcell, kmesh, omega=None,
     Gv = cell.get_Gv(mesh)
     ngrids = len(Gv)
 
-    n_compact_pairs = int3c2e_opt.get_n_compact_pairs()
+    n_compact_pairs = int3c2e._cart_ao_pairs(cell, int3c2e_opt.bas_ij_cache)
     mem_free = get_avail_mem(exclude_memory_pool=True)
     mem_free -= cd_j2c_cache[0].nbytes # cd_j2c_cache
     mem_free -= ngrids * naux * 16 # auxG_cache
     # To ensure tasks consistently distributed to each processor, the same batch
     # size should be used for int3c2e_evaluator for each processor.
-    batch_size = min(n_compact_pairs+1, int(mem_free*0.7) // (naux_cart*bvk_ncells*16*4))
-    log.debug('Avail GPU mem = %s GB. batch_size = %d', mem_free*1e-9, batch_size)
+    # Estimate one reduced SR input, recontracted SR, and final output,
+    pair_unit_size = 2*naux_cart + naux
+    batch_size = int(mem_free*.35) // (8 * pair_unit_size)
+    log.debug('Avail GPU mem = %.6g GB. batch_size = %d', mem_free*1e-9, batch_size)
     if batch_size < 1:
         raise RuntimeError('Insufficient GPU memory')
 
     cart = cell.cell.cart
     context_device = cp.cuda.device.get_device_id()
-    context = int3c2e_opt.int3c2e_evaluator(ao_pair_batch_size=batch_size, cart=cart)
+    context = int3c2e_opt.int3c2e_evaluator(ao_pair_batch_size=batch_size)
     bas_ij_batches = context[1]
 
     with_dd = not exclude_dd and int3c2e_opt.dd_ft_opt is not None
-    if not with_dd:
-        recontract, pair_addresses = int3c2e._create_pair_recontractor(
-            cell, bas_ij_batches, cart, bvk_ncells)
-    else:
-        dd_batch = cell.aggregate_shl_pairs(
-            int3c2e_opt.dd_ft_opt.bas_ij_cache, ft_ao.ft_ao_scheme()[0])
-        recontract, pair_addresses = int3c2e._create_pair_recontractor(
-            cell, bas_ij_batches + [dd_batch], cart, bvk_ncells)
+    metadata_batches = list(bas_ij_batches)
+    if with_dd:
+        dd_batches = int3c2e_opt._split_bas_ij_idx(
+            batch_size, ft_ao.ft_ao_scheme()[0],
+            bas_ij_cache=int3c2e_opt.dd_ft_opt.bas_ij_cache)
+        metadata_batches.extend(dd_batches)
+    recontract_params, pair_addresses, pair_offsets = int3c2e._pair_recontraction_info(
+        cell, metadata_batches, cart, bvk_ncells)
+    pair_offsets = pair_offsets[:len(bas_ij_batches)+1]
+    pair_slices = list(zip(pair_offsets[:-1], pair_offsets[1:]))
+    max_contracted_pairs = int(np.diff(pair_offsets).max(initial=0))
 
-    # Primitive diagonal blocks were half-weighted before contraction.
+    # Contracted AO diagonals are half-weighted during recontraction.
     # No additional contracted-diagonal correction is needed by J contractions.
     diag = np.empty(0, dtype=np.int32)
     cderi_idx = cp.asarray(pair_addresses, dtype=np.int32), diag
     nao_pairs = len(pair_addresses)
     log.debug('nao_pairs = %d, n_compact_pairs = %d', nao_pairs, n_compact_pairs)
 
-    ao_pair_counts = int3c2e._count_ao_pairs(cell, bas_ij_batches, cart, bvk_ncells)
+    ao_pair_counts = int3c2e._count_ao_pairs(cell, bas_ij_batches, True, bvk_ncells)
     max_pair_size = int(max(ao_pair_counts, default=0))
+    cderi_size = naux*nao_pairs*8
+    cderi_on_gpu = (multi_gpu.num_devices == 1 and
+                    cderi_size < get_avail_mem(exclude_memory_pool=True)*.6)
+    if cderi_on_gpu:
+        mem_free -= cderi_size
+    log.info('Requires %.6g GB %s memory', cderi_size*1e-9,
+             'GPU' if cderi_on_gpu else 'mapped host')
 
-    log.info('Requires %.6g GB mapped memory on host', naux*nao_pairs*8e-9)
-    cderi = empty_mapped((naux, nao_pairs))
-    cderi.fill(0.)
+    def allocate_cderi():
+        if cderi_on_gpu:
+            with cp.cuda.Device(context_device):
+                out = cp.zeros((naux, nao_pairs))
+                # Workers use other streams; publish only after initialization.
+                cp.cuda.get_current_stream().synchronize()
+                return out
+        out = empty_mapped((naux, nao_pairs))
+        zero_fill(out)
+        return out
 
     tasks = iter(range(len(ao_pair_counts)))
     def proc():
         device_id = cp.cuda.device.get_device_id()
-        stream = cp.cuda.get_current_stream()
         t1 = log.init_timer()
 
         local_context = context
         if device_id != context_device:
             local_context = int3c2e_opt.int3c2e_evaluator(
-                ao_pair_batch_size=batch_size, cart=cell.cell.cart)
+                ao_pair_batch_size=batch_size)
         eval_j3c, bas_ij_batches, _ = local_context
 
         shl_pair_batches = len(ao_pair_counts)
         aux_coeff = cp.asarray(cd_j2c_cache[0])
 
         ft_opt = ft_ao.FTOpt.from_intopt(int3c2e_opt)
-        eval_ft, ft_pair_offsets = ft_opt.ft_evaluator(
-            cart=cell.cell.cart, original_ao_order=False,
+        eval_ft, _ = ft_opt.ft_evaluator(
             bas_ij_batches=bas_ij_batches)
 
         log.debug1('cache auxG')
-        auxG = cp.asarray(cd_j2c_cache[0]).T.dot(ft_ao.ft_ao(auxcell, Gv).T)
-        auxG *= cp.asarray(coulG)
+        auxG = aux_coeff.T.dot(ft_ao.ft_ao(auxcell, Gv).T)
+        auxG *= cp.asarray(coulG[0])
 
-        avail_mem = mem_free - max_pair_size*naux_cart*bvk_ncells*8 # buf1
-        avail_mem -= max_pair_size*naux*8 # buf0
-        Gblksize = int(avail_mem//(16*(max_pair_size+naux*2))) // 32 * 32
+        # Budget the reduced SR input, recontracted SR and final output.
+        avail_mem = int(mem_free*.7)
+        avail_mem -= max_pair_size*naux_cart*8
+        avail_mem -= max_contracted_pairs*(naux_cart+naux)*8
+        Gblksize = min(ngrids, int(avail_mem //
+                        (16*(max_pair_size+max_contracted_pairs+naux*2))))
         if Gblksize <= 0:
             raise RuntimeError('Insufficient GPU memory')
-        Gblksize = min(Gblksize, ngrids)
         log.debug1('ngrids = %d Gblksize = %d naux=%d max_pair_size=%d',
                    ngrids, Gblksize, naux, max_pair_size)
-        buf0 = cp.empty(naux*max_pair_size)
-        buf1 = cp.empty(max_pair_size*naux_cart*bvk_ncells)
-        buf2 = cp.empty(max_pair_size*Gblksize, dtype=np.complex128)
-        write_buf = empty_mapped(naux*max_pair_size)
-        write_buf1 = empty_mapped(naux*max_pair_size)
-        future = None
-        for iteration, batch_id in enumerate(tasks):
+        pair_buf = cp.empty(max(max_pair_size*naux_cart*bvk_ncells,
+                                2*max_pair_size*Gblksize))
+        contracted_buf = cp.empty(max(naux_cart*max_contracted_pairs,
+                                      2*Gblksize*max_contracted_pairs))
+        output_buf = cp.empty(naux*max_contracted_pairs)
+        cderi = cderi_future.result()
+        if not cderi_on_gpu:
+            cderi = mapped_view(cderi)
+        for batch_id in tasks:
+            q0, q1 = pair_slices[batch_id]
             log.debug1('batch %d/%d', batch_id+1, shl_pair_batches)
-            j3c = eval_j3c(shl_pair_batch_id=batch_id, out=buf1)
-            if j3c.size == 0:
-                continue
-
-            pair_size = j3c.shape[0]
-            j3c_buf = ndarray((pair_size, naux), buffer=buf0)
+            inp_idx, offsets, coef, _ = recontract_params[batch_id]
+            ncolumns = q1-q0
+            inp_idx, offsets, coef = (cp.asarray(x) for x in (inp_idx, offsets, coef))
+            j3c = eval_j3c(shl_pair_batch_id=batch_id, out=pair_buf)
             if is_gamma_point:
-                j3c = j3c[:,0,:].dot(aux_coeff, out=j3c_buf)
+                j3c = j3c[:,0,:]
             else:
-                j3c = j3c.sum(axis=1).dot(aux_coeff, out=j3c_buf)
+                j3c = j3c.sum(axis=1)
+            sr = ndarray((ncolumns, naux_cart), buffer=contracted_buf)
+            int3c2e._recontract_cderi_gpu(sr, j3c, inp_idx, offsets, coef)
+            j3c = None
+            target = ndarray((ncolumns, naux), buffer=output_buf)
+            sr.dot(aux_coeff, out=target)
             t1 = log.timer_debug1(f'sr int3c2e on Device {device_id}', *t1)
 
+            # This LR contraction must run even for SR-only integrals (omega == rsdf_omega).
+            # In that case, only G=0 remains, and its correction removes the
+            # zero mode included in the real-space SR integrals.
             for p0, p1 in lib.prange(0, ngrids, Gblksize):
-                pqG = eval_ft(Gv[p0:p1], batch_id, out=buf2)
+                pqG = eval_ft(Gv[p0:p1], batch_id, out=pair_buf)
                 # \sum_G coulG * ints(ij * exp(-i G * r)) * ints(P * exp(i G * r))
                 # = \sum_G FT(ij, G) conj(FT(aux, G)) , where aux
                 # functions |P> are assumed to be real
-                contract('pG,rG->pr', pqG.view(np.float64),
-                         auxG[:,p0:p1].view(np.float64), beta=1, out=j3c)
-            j3c_buf = None
+                pqG_contracted = ndarray((ncolumns, 2*(p1-p0)), buffer=contracted_buf)
+                int3c2e._recontract_cderi_gpu(
+                    pqG_contracted, pqG.view(np.float64), inp_idx, offsets, coef)
+                # Real/imaginary components give Re[FT(ij,G) conj(FT(P,G))].
+                contract('pG,rG->pr', pqG_contracted,
+                         auxG[:,p0:p1].view(np.float64), beta=1, out=target)
             t1 = log.timer_debug1(f'ft_ao and lr int3c2e on Device {device_id}', *t1)
-
-            host_j3c = np.ndarray((pair_size, naux), buffer=write_buf)
-            j3c.get(out=host_j3c)
-            if future is not None:
-                future.result()
-            stream.synchronize()
-            future = writer.submit(recontract, batch_id, cderi, host_j3c)
-            write_buf, write_buf1 = write_buf1, write_buf
+            transpose_copy(target, cderi[:,q0:q1])
             t1 = log.timer_debug1(f'store int3c2e on Device {device_id}', *t1)
 
-        if future is not None:
-            future.result()
-
-    if n_compact_pairs > 0:
-        # One CPU writer serializes overlapping columns from all GPU workers.
-        # Context exit waits for submitted writes even if a producer fails.
-        with ThreadPoolExecutor(max_workers=1) as writer:
+    with ThreadPoolExecutor(max_workers=1) as allocator:
+        cderi_future = allocator.submit(allocate_cderi)
+        if n_compact_pairs > 0:
             multi_gpu.run(proc, non_blocking=True)
             multi_gpu.synchronize()
-    cderi = {0: cderi}
+        cderi = {0: cderi_future.result()}
 
     if with_dd:
         t1 = log.timer_debug1('compact part of GDF tensor', *t0)
         _append_dd_cderi(
-            int3c2e_opt, cderi, cd_j2c_cache, omega, recontract)
+            int3c2e_opt, cderi, cd_j2c_cache, omega,
+            recontract_params[len(bas_ij_batches):], dd_batches)
         t1 = log.timer_debug1('diffuse part of GDF tensor', *t1)
 
     cderip = None
@@ -581,42 +634,50 @@ def compressed_cderi_j_only(cell, auxcell, kmesh, omega=None,
     t1 = log.timer_debug1('build cderi', *t1)
     return cderi, cderip, cderi_idx
 
-def compressed_cderi_kk(cell, auxcell, kpts, kmesh=None, omega=None,
+def compressed_cderi_kk(cell, auxcell, kpts, bvkmesh=None, omega=None,
                         linear_dep_threshold=LINEAR_DEP_THR, exclude_dd=False,
                         int3c2e_opt=None):
     log = logger.new_logger(cell)
     t0 = log.init_timer()
 
-    if kmesh is None:
-        kmesh = kpts_to_kmesh(cell, kpts, rcut=cell.rcut+10, bound_by_supmol=False)
-    kpts = kpts.reshape(-1, 3)
-    bvk_ncells = int(np.prod(kmesh))
-    assert len(kpts) == bvk_ncells
-    kpt_iters = list(kk_adapted_iter(kmesh))
-    # uniq_kpts corresponds to the k-conserved k_aux = -(kj-ki)
-    uniq_kpts = kpts[[x[0] for x in kpt_iters]]
-    nkpts = len(uniq_kpts)
+    kpts, _ = _normalize_kpts(cell, kpts)
+    kpts = kpts.kpts
+    if bvkmesh is None:
+        bvkmesh = kpts_to_bvkmesh(cell, kpts, rcut=cell.rcut+10)
+    bvk_ncells = int(np.prod(bvkmesh))
+    kmesh, with_gamma_point = _get_kmesh(cell, kpts, bvkmesh)
+    assert kmesh is not None, "A complete MP mesh in cell.make_kpts ordering is required"
+    kpt_iters = list(kk_adapted_iter(kmesh, with_gamma_point))
+    # transfer mesh (q = kj - ki) must include gamma point.
+    qmesh = kmesh
+    qpts = _as_kpts_array(cell.make_kpts(qmesh, with_gamma_point=True))
+    uniq_qpts = qpts[[x[0] for x in kpt_iters]]
+    nqpts = len(uniq_qpts)
 
     if omega is None:
         omega = 0
     else:
         omega = abs(omega)
     if int3c2e_opt is None:
-        rsdf_omega = max(omega, _guess_omega(cell, kmesh))
+        rsdf_omega = max(omega, _guess_omega(cell, bvkmesh))
+        contraction_group_size = int(
+            (get_avail_mem()*.25 / (bvk_ncells * auxcell.nao * 8 * (2*nqpts+5)))**.5)
         int3c2e_opt = SRInt3c2eOpt(
-            cell, auxcell, omega=rsdf_omega, bvk_kmesh=kmesh).build(separate_dd=True)
+            cell, auxcell, omega=rsdf_omega, bvkmesh=bvkmesh).build(
+                separate_dd=True, contraction_group_size=contraction_group_size)
 
+    assert int3c2e_opt.pair_symmetry_level == 'recontracted_shell'
     cell = int3c2e_opt.cell
     auxcell = int3c2e_opt.auxcell
     rsdf_omega = int3c2e_opt.omega
     log.debug('omega = %g, rsdf_builder omega = %g', omega, rsdf_omega)
-
     log.debug('Generate auxcell 2c2e integrals. naux=%d', auxcell.nao)
+
     cd_j2c_cache, negative_metric_size = _precontract_j2c_aux_coeff(
-        auxcell, kpts, omega, rsdf_omega, linear_dep_threshold, kmesh)
+        auxcell, qpts, omega, rsdf_omega, linear_dep_threshold, qmesh)
     naux_cart = cd_j2c_cache[0].shape[0]
     naux_max = max(x.shape[1] for x in cd_j2c_cache)
-    n_compact_pairs = int3c2e_opt.get_n_compact_pairs()
+    n_compact_pairs = int3c2e._cart_ao_pairs(cell, int3c2e_opt.bas_ij_cache)
     log.debug1('n_compact_pairs = %d', n_compact_pairs)
 
     with_long_range = omega < rsdf_omega
@@ -626,150 +687,173 @@ def compressed_cderi_kk(cell, auxcell, kpts, kmesh=None, omega=None,
         assert cell.dimension == 3
         mesh = [1] * 3
     log.debug('mesh = %s', mesh)
-    coulG = _weighted_coulG_kpts(auxcell, mesh, omega, rsdf_omega, uniq_kpts)
+    coulG = _weighted_coulG_kpts(auxcell, mesh, omega, rsdf_omega, uniq_qpts)
     Gv = cell.get_Gv(mesh)
     ngrids = len(Gv)
 
     mem_free = get_avail_mem(exclude_memory_pool=True)
-    mem_free -= cd_j2c_cache[0].nbytes * nkpts # cd_j2c_cache
-    mem_free -= ngrids * naux_cart * 16 * nkpts # auxG_conj
+    mem_free -= cd_j2c_cache[0].nbytes * nqpts # cd_j2c_cache
+    mem_free -= ngrids * naux_cart * 16 * nqpts # auxG_conj
     # To ensure tasks consistently distributed to each processor, the same batch
     # size should be used for int3c2e_evaluator for each processor.
-    # Per-pair storage for work0 (complex k-space integrals) and work1
-    # (real-space integrals / metric contraction).
-    pair_bytes = naux_cart * (nkpts*16 + max(2, bvk_ncells)*8)
-    batch_size = min(n_compact_pairs+1, int(mem_free*0.9)//pair_bytes)
+    pair_bytes = 8*naux_cart + 16*((nqpts+1)*naux_cart + naux_max)
+    batch_size = int(mem_free*.3)//pair_bytes
     log.debug('Avail GPU mem = %s GB. batch_size = %d', mem_free*1e-9, batch_size)
     if batch_size < 1:
         raise RuntimeError('Insufficient GPU memory')
 
+    # Keep primitive pairs Cartesian; recontraction also transforms orbital AOs.
     cart = cell.cell.cart
     context_device = cp.cuda.device.get_device_id()
-    context = int3c2e_opt.int3c2e_evaluator(ao_pair_batch_size=batch_size, cart=cart)
+    context = int3c2e_opt.int3c2e_evaluator(ao_pair_batch_size=batch_size)
     bas_ij_batches = context[1]
 
     with_dd = not exclude_dd and int3c2e_opt.dd_ft_opt is not None
-    if not with_dd:
-        recontract, pair_addresses = int3c2e._create_pair_recontractor(
-            cell, bas_ij_batches, cart, bvk_ncells)
-    else:
-        dd_batch = cell.aggregate_shl_pairs(
-            int3c2e_opt.dd_ft_opt.bas_ij_cache, ft_ao.ft_ao_scheme()[0])
-        recontract, pair_addresses = int3c2e._create_pair_recontractor(
-            cell, bas_ij_batches + [dd_batch], cart, bvk_ncells)
+    metadata_batches = list(bas_ij_batches)
+    if with_dd:
+        dd_batches = int3c2e_opt._split_bas_ij_idx(
+            batch_size, ft_ao.ft_ao_scheme()[0],
+            bas_ij_cache=int3c2e_opt.dd_ft_opt.bas_ij_cache)
+        metadata_batches.extend(dd_batches)
+    recontract_params, pair_addresses, pair_offsets = int3c2e._pair_recontraction_info(
+        cell, metadata_batches, cart, bvk_ncells)
+    pair_offsets = pair_offsets[:len(bas_ij_batches)+1]
+    pair_slices = list(zip(pair_offsets[:-1], pair_offsets[1:]))
+    max_contracted_pairs = int(np.diff(pair_offsets).max(initial=0))
 
-    # Primitive diagonal blocks were half-weighted before contraction.
+    # Contracted AO diagonals are half-weighted during recontraction.
     # No additional contracted-diagonal correction is needed by J contractions.
     diag = np.empty(0, dtype=np.int32)
     cderi_idx = cp.asarray(pair_addresses, dtype=np.int32), cp.asarray(diag, dtype=np.int32)
     nao_pairs = len(pair_addresses)
-    ao_pair_counts = int3c2e._count_ao_pairs(cell, bas_ij_batches, cart, bvk_ncells)
+    ao_pair_counts = int3c2e._count_ao_pairs(cell, bas_ij_batches, True, bvk_ncells)
     max_pair_size = int(ao_pair_counts.max(initial=0))
     log.debug('nao_pairs = %d, n_compact_pairs = %d, max_pair_size = %d',
               nao_pairs, n_compact_pairs, max_pair_size)
 
-    naux_max = max(x.shape[1] for x in cd_j2c_cache)
-    log.info('Requires %.6g GB mapped memory on host',
-             len(cd_j2c_cache)*naux_max*nao_pairs*16e-9)
-    cderi = {}
-    for j2c_idx, (kp, kp_conj, ki_idx, kj_idx) in enumerate(kpt_iters):
-        naux = cd_j2c_cache[j2c_idx].shape[1]
-        cderi[kp] = empty_mapped((naux,nao_pairs), dtype=np.complex128)
-        cderi[kp].fill(0.)
+    cderi_size = naux_max * len(cd_j2c_cache) * nao_pairs * 16
+    cderi_on_gpu = (multi_gpu.num_devices == 1 and
+                    cderi_size < get_avail_mem(exclude_memory_pool=True)*.6)
+    if cderi_on_gpu:
+        mem_free -= cderi_size
+    log.info('Requires %.6g GB %s memory', cderi_size*1e-9,
+             'GPU' if cderi_on_gpu else 'mapped host')
+
+    def allocate_cderi(naux):
+        if cderi_on_gpu:
+            with cp.cuda.Device(context_device):
+                out = cp.zeros((naux, nao_pairs), dtype=np.complex128)
+                cp.cuda.get_current_stream().synchronize()
+                return out
+        out = empty_mapped((naux, nao_pairs), dtype=np.complex128)
+        zero_fill(out)
+        return out
 
     tasks = iter(range(len(ao_pair_counts)))
     def proc():
         device_id = cp.cuda.device.get_device_id()
-        stream = cp.cuda.get_current_stream()
         t1 = log.init_timer()
 
         local_context = context
         if device_id != context_device:
             local_context = int3c2e_opt.int3c2e_evaluator(
-                ao_pair_batch_size=batch_size, cart=cart)
+                ao_pair_batch_size=batch_size)
         eval_j3c, bas_ij_batches, _ = local_context
         shl_pair_batches = len(bas_ij_batches)
 
-        expLk = cp.exp(1j*cp.asarray(int3c2e_opt.bvkmesh_Ls.dot(uniq_kpts.T)))
-        expLk_conjz = expLk.conj().view(np.float64).reshape(bvk_ncells,nkpts,2)
-        expLk = None
+        expLk_conj = cp.exp(-1j*cp.asarray(int3c2e_opt.bvkmesh_Ls.dot(uniq_qpts.T)))
+        expLk_conjz = expLk_conj.view(np.float64).reshape(bvk_ncells,nqpts,2)
+        expLk_conj = None
 
         ft_opt = ft_ao.FTOpt.from_intopt(int3c2e_opt)
         eval_ft, _ = ft_opt.ft_evaluator(
-            cart=cell.cell.cart, original_ao_order=False, bas_ij_batches=bas_ij_batches)
+            bas_ij_batches=bas_ij_batches)
 
-        log.debug1('cache auxG')
-        Gk = asarray((Gv + uniq_kpts[:,None]).reshape(-1, 3))
-        auxG = ft_ao.ft_ao(auxcell, Gk).T
-        auxG = auxG.reshape(naux_cart,nkpts,ngrids)
-        # Note: in the case of ft_ao, auxG[kp].conj() != auxG[kp_conj]
-        # auxG_conj at -(kj-ki) = conj(kp)
-        #:auxG_conj = auxG.conj()
-        auxG_conj, auxG = auxG, None
-        auxG_conj.imag *= -1
-        auxG_conj *= cp.asarray(coulG)
+        log.debug1('cache transformed auxG')
+        aux_coeffs = [cp.asarray(x, dtype=np.complex128) for x in cd_j2c_cache]
+        auxG_cache = []
+        for j2c_idx, q in enumerate(uniq_qpts):
+            auxG = ft_ao.ft_ao(auxcell, Gv + q).T
+            # Note: in the case of ft_ao, auxG[kp].conj() != auxG[kp_conj]
+            # auxG_conj at -(kj-ki) = conj(kp)
+            #:auxG_conj = auxG.conj()
+            auxG = aux_coeffs[j2c_idx].T.dot(auxG.conj())
+            auxG *= cp.asarray(coulG[j2c_idx])
+            auxG_cache.append(auxG)
+        auxG = None
 
-        avail_mem = mem_free - max_pair_size*nkpts*naux_cart*16 # work0
-        work1_size = max_pair_size*max(2, bvk_ncells)*naux_cart
-        # work1 holds either the SR/metric tensors or pqG. Retain the
-        # auxiliary workspace allowance for both possible buffer sizes.
-        Gblksize = int(min((avail_mem-work1_size*8)//(naux_cart*32),
-                          avail_mem//(16*(max_pair_size+naux_cart*2)))) // 32 * 32
+        avail_mem = int(mem_free*.7)
+        avail_mem -= max_pair_size*naux_cart*(8+nqpts*16)
+        avail_mem -= max_contracted_pairs*(naux_cart+naux_max)*16
+        Gblksize = min(ngrids, int(avail_mem //
+                       (16*(max_pair_size+max_contracted_pairs+2*naux_max))))
         if Gblksize <= 0:
             raise RuntimeError('Insufficient GPU memory')
-        Gblksize = min(Gblksize, ngrids)
         log.debug1('ngrids = %d Gblksize = %d naux=%d max_pair_size=%d',
-                   ngrids, Gblksize, naux_max, batch_size)
-        work0 = cp.empty(nkpts*max_pair_size*naux_cart, dtype=np.complex128)
-        work1 = cp.empty(max(work1_size, max_pair_size*Gblksize*2))
-        write_buf = empty_mapped(max_pair_size*naux_max, dtype=np.complex128)
-        write_buf1 = empty_mapped(max_pair_size*naux_max, dtype=np.complex128)
-        future = None
+                   ngrids, Gblksize, naux_max, max_pair_size)
+        # Preserve the image-transformed SR integrals while processing each q.
+        sr_k_buf = cp.empty(nqpts*max_pair_size*naux_cart, dtype=np.complex128)
+        pair_buf = cp.empty(max(max_pair_size*naux_cart*bvk_ncells,
+                               2*max_pair_size*Gblksize))
+        contracted_buf = cp.empty(max_contracted_pairs*max(naux_cart, Gblksize),
+                                  dtype=np.complex128)
+        output_buf = cp.empty(max_contracted_pairs*naux_max, dtype=np.complex128)
+        outputs = {kp: future.result() for kp, future in cderi_futures.items()}
+        if not cderi_on_gpu:
+            outputs = {kp: mapped_view(out) for kp, out in outputs.items()}
         for batch_id in tasks:
             log.debug1('batch %d/%d', batch_id+1, shl_pair_batches)
-            j3c = eval_j3c(shl_pair_batch_id=batch_id, out=work1)
+            q0, q1 = pair_slices[batch_id]
+            ncolumns = q1-q0
+            inp_idx, offsets, coef, _ = recontract_params[batch_id]
+            inp_idx, offsets, coef = (
+                cp.asarray(x) for x in (inp_idx, offsets, coef))
+            j3c = eval_j3c(shl_pair_batch_id=batch_id, out=pair_buf)
             if j3c.size == 0:
                 continue
-
             pair_size = j3c.shape[0]
-            j3c_buf = ndarray((nkpts, pair_size, naux_cart, 2), buffer=work0)
-            j3c = contract('pLr,LKz->Kprz', j3c, expLk_conjz, out=j3c_buf)
-            j3c = j3c.view(np.complex128)[:,:,:,0]
+            sr_k = ndarray((nqpts, pair_size, naux_cart, 2), buffer=sr_k_buf)
+            contract('pLr,LKz->Kprz', j3c, expLk_conjz, out=sr_k)
+            sr_k = sr_k.view(np.complex128)[:,:,:,0]
+            j3c = None
             t1 = log.timer_debug1(f'sr int3c2e on Device {device_id}', *t1)
 
-            for j2c_idx, (kp, kp_conj, ki_idx, kj_idx) in enumerate(kpt_iters):
-                for p0, p1 in lib.prange(0, ngrids, Gblksize):
-                    auxG_c = auxG_conj[:,j2c_idx,p0:p1]
-                    pqG = eval_ft(Gv[p0:p1] + kpts[kp], batch_id, out=work1)
-                    # \sum_G coulG * ints(ij * exp(-i G * r)) * ints(P * exp(i G * r))
-                    # = \sum_G FT(ij, G) conj(FT(aux, G)) , where aux functions |P>
-                    # are assumed to be real
-                    contract('pG,rG->pr', pqG, auxG_c, beta=1., out=j3c[j2c_idx])
-
-                aux_coeff = cp.asarray(cd_j2c_cache[j2c_idx]) # at -(kj-ki)
+            for j2c_idx, (kp, _, _, _) in enumerate(kpt_iters):
+                aux_coeff = aux_coeffs[j2c_idx]
                 naux = aux_coeff.shape[1]
-                cderi_k = ndarray((pair_size, naux), dtype=np.complex128, buffer=work1)
-                cderi_k = j3c[j2c_idx].dot(aux_coeff, out=cderi_k)
-                host_j3c = np.ndarray((pair_size, naux), dtype=np.complex128, buffer=write_buf)
-                cderi_k.get(out=host_j3c)
-                if future is not None:
-                    future.result()
-                stream.synchronize()
-                future = writer.submit(
-                    recontract, batch_id, cderi[kp], host_j3c)
-                write_buf, write_buf1 = write_buf1, write_buf
+                sr = ndarray((ncolumns, naux_cart), dtype=np.complex128,
+                             buffer=contracted_buf)
+                int3c2e._recontract_cderi_gpu(
+                    sr, sr_k[j2c_idx], inp_idx, offsets, coef)
+                target = ndarray((ncolumns, naux), dtype=np.complex128,
+                                 buffer=output_buf)
+                sr.dot(aux_coeff, out=target)
+                # Retain the zero-mode correction for SR-only integrals.
+                for p0, p1 in lib.prange(0, ngrids, Gblksize):
+                    pqG = eval_ft(Gv[p0:p1] + qpts[kp], batch_id, out=pair_buf)
+                    pqG_contracted = ndarray((ncolumns, p1-p0), dtype=np.complex128,
+                                             buffer=contracted_buf)
+                    int3c2e._recontract_cderi_gpu(
+                        pqG_contracted, pqG, inp_idx, offsets, coef)
+                    contract('pG,rG->pr', pqG_contracted,
+                             auxG_cache[j2c_idx][:,p0:p1], beta=1., out=target)
+                transpose_copy(target, outputs[kp][:,q0:q1])
             t1 = log.timer_debug1(f'lr int3c2e and store int3c2e on Device {device_id}', *t1)
-        if future is not None:
-            future.result()
 
-    if n_compact_pairs > 0:
-        with ThreadPoolExecutor(max_workers=1) as writer:
+    with ThreadPoolExecutor(max_workers=1) as allocator:
+        cderi_futures = {
+            kp: allocator.submit(allocate_cderi, cd_j2c_cache[j2c_idx].shape[1])
+            for j2c_idx, (kp, _, _, _) in enumerate(kpt_iters)
+        }
+        if n_compact_pairs > 0:
             multi_gpu.run(proc, non_blocking=True)
             multi_gpu.synchronize()
+        cderi = {kp: future.result() for kp, future in cderi_futures.items()}
     if with_dd:
         t1 = log.timer_debug1('compact part of GDF tensor', *t0)
-        _append_dd_cderi(int3c2e_opt, cderi, cd_j2c_cache, omega,
-                         recontract, uniq_kpts)
+        _append_dd_cderi(
+            int3c2e_opt, cderi, cd_j2c_cache, omega,
+            recontract_params[len(bas_ij_batches):], dd_batches, uniq_qpts)
         t1 = log.timer_debug1('diffuse part of GDF tensor', *t1)
 
     cderip = None
@@ -782,19 +866,19 @@ def compressed_cderi_kk(cell, auxcell, kpts, kmesh=None, omega=None,
     log.timer_debug1('build cderi', *t0)
     return cderi, cderip, cderi_idx
 
-def _precontract_j2c_aux_coeff(auxcell, kpts, omega, rsdf_omega,
-                               linear_dep_threshold, kmesh=None):
+def _precontract_j2c_aux_coeff(auxcell, qpts, omega, rsdf_omega,
+                               linear_dep_threshold, qmesh=None):
     auxcell = SortedGTO.from_cell(auxcell)
-    if kmesh is None:
-        j2c = _get_2c2e(auxcell, kpts, omega, rsdf_omega, kmesh)
+    if qmesh is None: # gamma point
+        j2c = _get_2c2e(auxcell, qpts, omega, rsdf_omega, qmesh)
         if j2c.ndim == 2:
             j2c = j2c[None]
     else:
-        assert len(kpts) == np.prod(kmesh)
-        kpt_iters = list(kk_adapted_iter(kmesh))
-        # uniq_kpts corresponds to (kj-ki)
-        uniq_kpts = kpts[[x[0] for x in kpt_iters]]
-        j2c = _get_2c2e(auxcell, uniq_kpts, omega, rsdf_omega, kmesh)
+        assert len(qpts) == np.prod(qmesh)
+        kpt_iters = list(kk_adapted_iter(qmesh))
+        # uniq_qpts corresponds to (kj-ki)
+        uniq_qpts = qpts[[x[0] for x in kpt_iters]]
+        j2c = _get_2c2e(auxcell, uniq_qpts, omega, rsdf_omega, qmesh)
         # DF metric for self-conjugated k-point should be real
         j2c = [j2c_k.real if kp == kp_conj else j2c_k
                for j2c_k, (kp, kp_conj, _, _) in zip(j2c, kpt_iters)]
@@ -846,7 +930,9 @@ def unpack_cderi(cderi_compressed, cderi_idx, k_idx, kk_conserv, expLk, nao,
         k_idx (int):
             The index of the k-point = kpt_j - kpt_i
         kk_conserv (ndarray):
-            kk = kk_conserv[ki,kj] satisfies kpts[kk] = kpts[kj] - kpts[ki] + 2n\pi
+            kk = kk_conserv[ki,kj] satisfies qpts[kk] = kpts[kj] - kpts[ki],
+            where qpts is the Gamma-containing transfer mesh and G is a reciprocal
+            lattice vector.
             This table can be created by k2gamma.double_translation_indices(kmesh)
             (kk_conserv == k_idx) gives all the ki,kj pairs that can produce k_idx.
         axis (int):
@@ -919,9 +1005,9 @@ def _symmetrize_cderi(out, ki_idx=None):
     naux *= out.dtype.itemsize // 8
     stream = cp.cuda.get_current_stream()
     err = libpbc.symmetrize_cderi(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(out.data.ptr, ctypes.c_void_p), mapping_ptr,
-        ctypes.c_int(nkpts), ctypes.c_int(nao), ctypes.c_int(naux))
+        ctypes.c_int(nkpts), ctypes.c_int(nao), ctypes.c_int(naux),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
     if err != 0:
         raise RuntimeError('symmetrize_cderi kernel failed')
     return out
@@ -935,9 +1021,9 @@ def _unpack_cderi_v2(cderi_compressed, pair_address, kj_idx, conj_mapping,
     kpts for orbital i in (ij|aux). This version does the same thing as
     unpack_cderi in a more efficient way.
 
-    Input contains ordered partial tensors with half-weighted primitive
-    diagonal blocks. Complete symmetry by addition after the Fourier transform,
-    since both contracted AO orientations may contain independent contributions.
+    Input may contain ordered partial tensors, or complete AO pairs in one
+    orientation with half-weighted AO diagonals. Complete symmetry by addition
+    after the Fourier transform, including the exchanged momentum orientation.
 
     Args:
         cderi_compressed :
@@ -948,13 +1034,14 @@ def _unpack_cderi_v2(cderi_compressed, pair_address, kj_idx, conj_mapping,
             These indices are obtained from k-point conservation table
             kk_conserv = k2gamma.double_translation_indices(kmesh).
             This table encodes k-point relationships for (ij|k) 3c2e integrals.
-            kk = kk_conserv[ki,kj] satisfies kpts[kk] = kpts[kj] - kpts[ki] + 2n\pi
+            kk = kk_conserv[ki,kj] satisfies qpts[kk] = kpts[kj] - kpts[ki],
+            where qpts is the Gamma-containing transfer mesh and G is a reciprocal
+            lattice vector.
             The indices can be extracted via
             ki_idx, kj_idx = np.where(kk_conserv == k_idx)
         conj_mapping (ndarray):
-            Given image index k in BvK cell, conj_mapping[k] shows the
-            associated (-k) image in BvK cell. This table can be created by
-            the pbc.lib.kpts_helper.conj_images_in_bvk_cell(kmesh) function.
+            Orbital k-point indices mapping k to -k modulo reciprocal lattice
+            vectors, as returned by pbc.lib.kpts_helper.conj_kpts.
         axis (int):
             which index to apply the real-space to k-index transformation.
             If axis=0, transform i in (ij|k) with conj(exp(L*k)). If axis=1,
@@ -987,14 +1074,14 @@ def _unpack_cderi_v2(cderi_compressed, pair_address, kj_idx, conj_mapping,
             j3c_ptr = ctypes.cast(cderi_compressed.data.ptr, ctypes.c_void_p)
         stream = cp.cuda.get_current_stream()
         err = kern(
-            ctypes.cast(stream.ptr, ctypes.c_void_p),
             ctypes.cast(cderi.data.ptr, ctypes.c_void_p), ctypes.c_int(naux),
             j3c_ptr,
             ctypes.cast(pair_address.data.ptr, ctypes.c_void_p),
             ctypes.c_int(nao_pairs),
             ctypes.c_int(nL*nao),
             ctypes.c_int(0), ctypes.c_int(naux),
-            ctypes.c_int(0), ctypes.c_int(on_host))
+            ctypes.c_int(0), ctypes.c_int(on_host),
+            ctypes.cast(stream.ptr, ctypes.c_void_p))
         if err != 0:
             raise RuntimeError('decompress_and_transpose kernel failed')
     else:
@@ -1040,14 +1127,13 @@ def _unpack_cderi_v2(cderi_compressed, pair_address, kj_idx, conj_mapping,
 def get_pp_loc_part1(cell, kpts=None, with_pseudo=True, verbose=None):
     log = logger.new_logger(cell, verbose)
 
-    is_single_kpt = kpts is not None and kpts.ndim == 1
-    is_gamma_point = kpts is None or is_zero(kpts)
-    if is_single_kpt:
-        kpts = kpts.reshape(1, 3)
+    kpts, is_single_kpt = _normalize_kpts(cell, kpts)
+    is_gamma_point = kpts.is_gamma_only()
+    kpts = kpts.kpts
     if is_gamma_point:
-        bvk_kmesh = np.ones(3, dtype=int)
+        bvkmesh = np.ones(3, dtype=int)
     else:
-        bvk_kmesh = kpts_to_kmesh(cell, kpts, bound_by_supmol=True)
+        bvkmesh = kpts_to_bvkmesh(cell, kpts, bound_by_supmol=True)
 
     # Guess range-separation parameter based on system size
     omega = 0.4
@@ -1063,7 +1149,7 @@ def get_pp_loc_part1(cell, kpts=None, with_pseudo=True, verbose=None):
               omega, ke_cutoff, mesh)
 
     fakenuc = aft_cpu._fake_nuc(cell, with_pseudo=with_pseudo)
-    int3c2e_opt = SRInt3c2eOpt(cell, fakenuc, omega=-omega, bvk_kmesh=bvk_kmesh).build()
+    int3c2e_opt = SRInt3c2eOpt(cell, fakenuc, omega=-omega, bvkmesh=bvkmesh).build()
     charges = -cp.asarray(cell.atom_charges(), dtype=np.float64)
     nuc = int3c2e_opt.contract_auxvec(charges, kpts)
 
@@ -1091,6 +1177,9 @@ def get_pp_loc_part1(cell, kpts=None, with_pseudo=True, verbose=None):
 
 def get_nuc(cell, kpts=None):
     '''Get the periodic nuc-el AO matrix, with G=0 removed.
+
+    kpts follows the PySCF kpts convention; see
+    gpu4pyscf.pbc.lib.kpts_helper._normalize_kpts.
     '''
     log = logger.new_logger(cell)
     t0 = log.init_timer()
@@ -1100,15 +1189,19 @@ def get_nuc(cell, kpts=None):
 
 def get_pp(cell, kpts=None):
     '''Get the periodic pseudopotential nuc-el ao matrix, with G=0 removed.
+
+    kpts follows the PySCF kpts convention; see
+    gpu4pyscf.pbc.lib.kpts_helper._normalize_kpts.
     '''
-    from gpu4pyscf.pbc.gto.pseudo.pp_int import get_pp_nl_gpu
+    from gpu4pyscf.pbc.gto.pseudo.pp_int import get_pp_nl
     log = logger.new_logger(cell)
     t0 = log.init_timer()
-    is_single_kpt = kpts is not None and kpts.ndim == 1
+    kpts, is_single_kpt = _normalize_kpts(cell, kpts)
+    kpts = kpts.kpts
     pp2builder = aft_cpu._IntPPBuilder(cell, kpts)
     vpp  = cp.asarray(pp2builder.get_pp_loc_part2())
     t1 = log.timer_debug1('get_pp_loc_part2', *t0)
-    vpp += cp.asarray(get_pp_nl_gpu(cell, kpts))
+    vpp += cp.asarray(get_pp_nl(cell, kpts))
     t1 = log.timer_debug1('get_pp_nl', *t1)
 
     vpp += get_pp_loc_part1(cell, kpts, with_pseudo=True, verbose=log)

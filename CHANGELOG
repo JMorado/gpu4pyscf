@@ -1,18 +1,3 @@
-v1.9.3 (2026-11-25)
--------------------
-* Fixes
-  - Overly tight atomic SCF convergence requirements in the AUTOSAD initial guess. (#1076)
-  - Exponential scaling in local ECP CUDA kernels, affecting integrals for tight orbitals displaced from ECP centers. (#1072)
-
-
-v1.9.2 (2026-11-10)
--------------------
-* Fixes
-  - CUDA synchronization bugs in direct-SCF gradient and Hessian kernels. (#1024)
-  - Periodic DFT import and NumInt2C compatibility with PySCF 2.15. (#1034)
-  - CUDA stream synchronization in density-fitting integral prefetch from host memory, affecting Hessian calculations. (#1036)
-
-
 v1.9.1 (2026-11-03)
 -------------------
 * New Features

@@ -209,7 +209,8 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
             ctypes.cast(ao_pair_loc.data.ptr, ctypes.c_void_p),
             ctypes.c_int(aux_ao_offset),
             ctypes.c_int(nao), ctypes.c_int(nao_pair),
-            ctypes.c_int(naux_in_batch), ctypes.c_int(mol.natm))
+            ctypes.c_int(naux_in_batch), ctypes.c_int(mol.natm),
+            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
         if err != 0:
             raise RuntimeError('int3c2e_ejk_ip1 failed')
     buf = buf1 = buf2 = compressed = dm_tensor = dm_tensor1 = tmp = None
@@ -261,6 +262,15 @@ class Gradients(uhf_grad.Gradients):
         '''
         mf = self.base
         if dm is None: dm = mf.make_rdm1()
+        if getattr(mf, 'only_dfj', False) and k_factor != 0:
+            # Exchange is exact in the SCF, so its gradient must be exact too.
+            ejk = uhf_grad.Gradients.jk_energy_per_atom(
+                self, dm, 0, k_factor, omega=omega, lr_factor=lr_factor,
+                sr_factor=sr_factor, hermi=hermi, verbose=verbose)
+            if j_factor != 0:
+                ejk = ejk + self.jk_energy_per_atom(
+                    dm, j_factor, 0, hermi=hermi, verbose=verbose)
+            return ejk
         mol = mf.with_df.mol
         auxmol = mf.with_df.auxmol
         mf.with_df.reset() # Release GPU memory

@@ -25,16 +25,17 @@ import pyscf.pbc.gto as gto
 from pyscf import lib
 from pyscf.pbc.dft.multigrid import multigrid
 from pyscf.pbc.lib.kpts import KPoints
-from pyscf.pbc.df.df_jk import _format_kpts_band
 from pyscf.gto.mole import ATOM_OF, ANG_OF, NPRIM_OF, NCTR_OF, PTR_EXP, PTR_COEFF, PTR_COORD
 from pyscf.pbc.dft import gen_grid as pbc_gen_grid_cpu
 from pyscf.pbc import tools as pbc_tools_cpu
-from gpu4pyscf.pbc.gto.pseudo.pp_int import get_pp_nl_gpu
-from pyscf.pbc.lib.kpts_helper import is_gamma_point
+from gpu4pyscf import BACKEND
+from gpu4pyscf.pbc.gto.pseudo.pp_int import get_pp_nl
+from gpu4pyscf.pbc.lib.kpts_helper import _normalize_kpts
 from gpu4pyscf.lib import logger, utils
 from gpu4pyscf.dft import numint
 from gpu4pyscf.pbc.df.aft import _get_ZSI
-from gpu4pyscf.pbc.df.fft_jk import _format_dms, _format_jks
+from gpu4pyscf.pbc.df.fft_jk import (
+    _format_dms, _format_jks, _format_kpts_band)
 from gpu4pyscf.pbc.gto.cell import get_Gv
 from gpu4pyscf.pbc.tools import pbc as pbc_tools
 import gpu4pyscf.pbc.dft.multigrid as multigrid_v1
@@ -173,7 +174,8 @@ def _unique_image_pair(translation_vectors):
 
 def image_phase_for_kpts(cell, neighboring_images, kpts=None):
     n_images = len(neighboring_images)
-    if kpts is None or is_gamma_point(kpts):
+    kpts, _ = _normalize_kpts(cell, kpts)
+    if kpts.is_gamma_only():
         phase_diff_among_images = cp.asarray([[1.0]])
         image_pair_difference_index = cp.zeros((n_images, n_images), dtype=cp.int32)
     else:
@@ -183,7 +185,7 @@ def image_phase_for_kpts(cell, neighboring_images, kpts=None):
             lattice_vectors,
         )
         phase_diff_among_images = cp.exp(
-            1j * cp.asarray(kpts.reshape(-1, 3)).dot(difference_images.T)
+            1j * cp.asarray(kpts.kpts).dot(difference_images.T)
         )
     return phase_diff_among_images, image_pair_difference_index
 
@@ -218,6 +220,7 @@ def count_non_trivial_pairs(
         cast_to_pointer(bas),
         cast_to_pointer(env),
         ctypes.c_double(threshold_in_log),
+        ctypes.c_void_p(cp.cuda.get_current_stream().ptr),
     )
     if err != 0:
         raise RuntimeError(f'count_non_trivial_pairs for li={i_angular} lj={j_angular} failed')
@@ -274,6 +277,7 @@ def screen_gaussian_pairs(
         cast_to_pointer(bas),
         cast_to_pointer(env),
         ctypes.c_double(threshold_in_log),
+        ctypes.c_void_p(cp.cuda.get_current_stream().ptr),
     )
     if err != 0:
         raise RuntimeError(f'screen_gaussian_pairs for li={i_angular} lj={j_angular} failed')
@@ -304,6 +308,7 @@ def assign_pairs_to_blocks(
     n_blocks = np.prod(n_blocks_abc)
     n_pairs_on_blocks = cp.zeros(n_blocks + 1, dtype=cp.int32)
     n_unstable_pairs_on_blocks = cp.zeros(n_blocks + 1, dtype = cp.int32)
+    stream = cp.cuda.get_current_stream()
     err = libgpbc.count_pairs_on_blocks(
         cast_to_pointer(n_pairs_on_blocks),
         cast_to_pointer(n_unstable_pairs_on_blocks),
@@ -321,7 +326,8 @@ def assign_pairs_to_blocks(
         cast_to_pointer(mesh),
         cast_to_pointer(atm),
         cast_to_pointer(bas),
-        cast_to_pointer(env)
+        cast_to_pointer(env),
+        ctypes.c_void_p(stream.ptr)
     )
     has_unstable_pairs = (n_unstable_pairs_on_blocks[-1] > 0)
     if not has_warned_instability and has_unstable_pairs:
@@ -360,7 +366,8 @@ def assign_pairs_to_blocks(
         cast_to_pointer(mesh),
         cast_to_pointer(atm),
         cast_to_pointer(bas),
-        cast_to_pointer(env)
+        cast_to_pointer(env),
+        ctypes.c_void_p(stream.ptr)
     )
 
     return (
@@ -644,10 +651,12 @@ def sort_gaussian_pairs(mydf, xc_type="LDA", gamma_point=False, unrestricted=Fal
     reciprocal_lattice_vectors = np.asarray(np.linalg.inv(lattice_vectors.T), order="C")
 
     reciprocal_norms = np.linalg.norm(reciprocal_lattice_vectors, axis=1)
+    stream = cp.cuda.get_current_stream()
     libgpbc.update_lattice_vectors(
         lattice_vectors.ctypes,
         reciprocal_lattice_vectors.ctypes,
-        reciprocal_norms.ctypes
+        reciprocal_norms.ctypes,
+        ctypes.c_void_p(stream.ptr)
     )
 
     tasks = getattr(mydf, "tasks", None)
@@ -674,7 +683,7 @@ def sort_gaussian_pairs(mydf, xc_type="LDA", gamma_point=False, unrestricted=Fal
         )
 
         dxyz_dabc = lattice_vectors / mesh[:,None]
-        libgpbc.update_dxyz_dabc(dxyz_dabc.ctypes)
+        libgpbc.update_dxyz_dabc(dxyz_dabc.ctypes, ctypes.c_void_p(stream.ptr))
         n_blocks_abc = np.asarray(np.ceil(mesh / block_size), dtype=cp.int32)
         equivalent_cell_in_localized, coeff_in_localized = (
             subcell_in_localized_region.decontract_basis(to_cart=True, aggregate=True)
@@ -938,6 +947,7 @@ def evaluate_density_wrapper(pairs_info, dm_slice, img_phase, ignore_imag=True, 
             ctypes.c_int(n_channels),
             ctypes.c_int(pairs_info["is_non_orthogonal"]),
             use_float_precision,
+            ctypes.c_void_p(cp.cuda.get_current_stream().ptr),
         )
         if err != 0:
             raise RuntimeError(f'evaluate_density_driver for li={i_angular} lj={j_angular} failed')
@@ -1006,7 +1016,7 @@ def evaluate_density_on_g_mesh(mydf, dm_kpts, kpts=None, xc_type='LDA'):
             pairs["concatenated_coeff"],
         )
 
-        libgpbc.update_dxyz_dabc(pairs["dxyz_dabc"].ctypes)
+        libgpbc.update_dxyz_dabc(pairs["dxyz_dabc"].ctypes, ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
 
         img_phase = image_phase_for_kpts(cell, pairs["neighboring_images"], kpts)
         density = (
@@ -1113,6 +1123,7 @@ def evaluate_xc_wrapper(pairs_info, xc_weights, img_phase, with_tau=False):
             ctypes.c_int(n_channels),
             ctypes.c_int(pairs_info["is_non_orthogonal"]),
             use_float_precision,
+            ctypes.c_void_p(cp.cuda.get_current_stream().ptr),
         )
         if err != 0:
             raise RuntimeError(f'evaluate_xc_driver for li={i_angular} lj={j_angular} failed')
@@ -1161,16 +1172,9 @@ def convert_xc_on_g_mesh_to_fock(
 
     xc_on_g_mesh = xc_on_g_mesh.reshape(n_channels, density_slices, *mydf.mesh)
 
-    if kpts is None:
-        kpts = np.zeros((1,3))
-    elif isinstance(kpts, KPoints):
-        kpts = kpts.kpts
-    is_single_kpt = kpts.ndim == 1
-    if is_single_kpt:
-        kpts = kpts.reshape(1, 3)
-    assert kpts.ndim == 2
+    kpts, _ = _normalize_kpts(cell, kpts)
     n_k_points = len(kpts)
-    at_gamma_point = multigrid.gamma_point(kpts)
+    at_gamma_point = kpts.is_gamma_only()
 
     if hermi != 1:
         raise NotImplementedError
@@ -1192,7 +1196,7 @@ def convert_xc_on_g_mesh_to_fock(
         interpolated_xc = cp.asarray(ifft_in_place(interpolated_xc).real, order="C")
 
         n_ao_in_localized = len(pairs["ao_indices_in_localized"])
-        libgpbc.update_dxyz_dabc(pairs["dxyz_dabc"].ctypes)
+        libgpbc.update_dxyz_dabc(pairs["dxyz_dabc"].ctypes, ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
         img_phase = image_phase_for_kpts(cell, pairs["neighboring_images"], kpts)
         fock_slice = evaluate_xc_wrapper(pairs, interpolated_xc, img_phase, with_tau=with_tau)
         fock_slice = contract("nkpq,pi->nkiq", fock_slice, pairs["coeff_in_localized"])
@@ -1313,6 +1317,7 @@ def evaluate_xc_gradient_wrapper(
             ctypes.c_int(n_channels),
             ctypes.c_int(pairs_info["is_non_orthogonal"]),
             use_float_precision,
+            ctypes.c_void_p(cp.cuda.get_current_stream().ptr),
         )
         if err != 0:
             raise RuntimeError(f'evaluate_xc_gradient_driver for li={i_angular} lj={j_angular} failed')
@@ -1382,7 +1387,7 @@ def convert_xc_on_g_mesh_to_fock_gradient(
             pairs["concatenated_coeff"],
         )
 
-        libgpbc.update_dxyz_dabc(pairs["dxyz_dabc"].ctypes)
+        libgpbc.update_dxyz_dabc(pairs["dxyz_dabc"].ctypes, ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
 
         img_phase = image_phase_for_kpts(cell, pairs["neighboring_images"], kpts)
         evaluate_xc_gradient_wrapper(
@@ -1399,13 +1404,14 @@ def convert_xc_on_g_mesh_to_fock_gradient(
 
 #FIXME: merge to multigrid_v1.get_pp
 def get_nuc(ni, kpts=None):
+    """Get the periodic nuc-el AO matrix, with G=0 removed.
+
+    kpts follows the PySCF kpts convention; see
+    gpu4pyscf.pbc.lib.kpts_helper._normalize_kpts.
+    """
     if ni.sorted_gaussian_pairs is None:
         ni.build()
-    is_single_kpt = kpts is not None and kpts.ndim == 1
-    if kpts is None:
-        kpts = np.zeros((1, 3))
-    else:
-        kpts = kpts.reshape(-1, 3)
+    kpts, is_single_kpt = _normalize_kpts(ni.cell, kpts)
     cell = ni.cell
     mesh = ni.mesh
     vneG = multigrid_v1.eval_nucG(cell, mesh)
@@ -1417,14 +1423,13 @@ def get_nuc(ni, kpts=None):
 
 #FIXME: merge to multigrid_v1.get_pp
 def get_pp(ni, kpts=None):
-    """Get the periodic pseudopotential nuc-el AO matrix, with G=0 removed."""
+    """Get the periodic pseudopotential nuc-el AO matrix, with G=0 removed.
+    kpts follows the PySCF kpts convention; see
+    gpu4pyscf.pbc.lib.kpts_helper._normalize_kpts.
+    """
     if ni.sorted_gaussian_pairs is None:
         ni.build()
-    is_single_kpt = kpts is not None and kpts.ndim == 1
-    if kpts is None:
-        kpts = np.zeros((1, 3))
-    else:
-        kpts = kpts.reshape(-1, 3)
+    kpts, is_single_kpt = _normalize_kpts(ni.cell, kpts)
     cell = ni.cell
     log = logger.new_logger(cell)
     t0 = log.init_timer()
@@ -1435,8 +1440,8 @@ def get_pp(ni, kpts=None):
     vpp = convert_xc_on_g_mesh_to_fock(ni, vpplocG, hermi=1, kpts=kpts)[0]
     t1 = log.timer_debug1("vpploc", *t0)
 
-    vppnl = get_pp_nl_gpu(cell, kpts)
-    for k, kpt in enumerate(kpts):
+    vppnl = get_pp_nl(cell, kpts)
+    for k in range(len(kpts)):
         if is_single_kpt:
             vpp[k] += cp.asarray(vppnl[k].real)
         else:
@@ -1466,10 +1471,8 @@ def get_j_kpts(ni, dm_kpts, hermi=1, kpts=None, kpts_band=None):
         vj : (*, nkpts, nao, nao) ndarray
         or list of vj if the input dm_kpts is a list of DMs
     '''
-    if kpts is None:
-        kpts = np.zeros((1, 3))
-    else:
-        kpts = kpts.reshape(-1, 3)
+    input_kpts = kpts
+    kpts, _ = _normalize_kpts(ni.cell, kpts)
     cell = ni.cell
     log = logger.new_logger(cell)
     t0 = log.init_timer()
@@ -1489,7 +1492,7 @@ def get_j_kpts(ni, dm_kpts, hermi=1, kpts=None, kpts_band=None):
     kpts_band, input_band = _format_kpts_band(kpts_band, kpts), kpts_band
     xc_for_fock = convert_xc_on_g_mesh_to_fock(ni, coulomb_on_g_mesh, hermi, kpts_band)
     t0 = log.timer("vj", *t0)
-    return _format_jks(xc_for_fock, dm_kpts, input_band, kpts)
+    return _format_jks(xc_for_fock, dm_kpts, input_band, input_kpts)
 
 def nr_rks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
            kpts=None, kpts_band=None, with_j=False, verbose=None):
@@ -1521,10 +1524,7 @@ def nr_rks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
         ni.build(xc_type)
 
     input_kpts = kpts
-    if kpts is None:
-        kpts = np.zeros((1, 3))
-    else:
-        kpts = kpts.reshape(-1, 3)
+    kpts, _ = _normalize_kpts(ni.cell, kpts)
     dm_kpts = cp.asarray(dm_kpts, order="C")
     dms = _format_dms(dm_kpts, kpts)
     nset = dms.shape[0]
@@ -1622,10 +1622,7 @@ def nr_uks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
         ni.build(xc_type)
 
     input_kpts = kpts
-    if kpts is None:
-        kpts = np.zeros((1, 3))
-    else:
-        kpts = kpts.reshape(-1, 3)
+    kpts, _ = _normalize_kpts(ni.cell, kpts)
     dm_kpts = cp.asarray(dm_kpts, order="C")
     dms = _format_dms(dm_kpts, kpts)
     nset = dms.shape[0]
@@ -1736,10 +1733,7 @@ def get_veff_ip1(
     k-points. This should return the energy per cell directly and will be
     changed in future.
     '''
-    if kpts is None:
-        kpts = np.zeros((1, 3))
-    else:
-        kpts = kpts.reshape(-1, 3)
+    kpts, _ = _normalize_kpts(ni.cell, kpts)
     log = logger.new_logger(ni, verbose)
     t0 = log.init_timer()
     cell = ni.cell
@@ -1878,10 +1872,7 @@ def _rks_exc_strain_deriv(ni, xc_code, dm_kpts, kpts=None, with_j=False, with_nu
         _get_weight_strain_derivatives, _contract_coulomb_and_nuc)
 
     cell = ni.cell
-    if kpts is None:
-        kpts = np.zeros((1, 3))
-    else:
-        kpts = kpts.reshape(-1, 3)
+    kpts, _ = _normalize_kpts(ni.cell, kpts)
     dm_kpts = cp.asarray(dm_kpts, order='C')
 
     mesh = ni.mesh
@@ -1898,7 +1889,7 @@ def _rks_exc_strain_deriv(ni, xc_code, dm_kpts, kpts=None, with_j=False, with_nu
 
     image_translations = _neighboring_image_translations(ni)
     disp = 1e-4
-    scaled_kpts = kpts.dot(cell.lattice_vectors().T)
+    scaled_kpts = kpts.kpts.dot(cell.lattice_vectors().T)
     rho1 = cp.empty((3, 3, nvar, ngrids))
     for x in range(3):
         for y in range(3):
@@ -1940,10 +1931,7 @@ def _uks_exc_strain_deriv(ni, xc_code, dm_kpts, kpts=None, with_j=False, with_nu
         _get_weight_strain_derivatives, _contract_coulomb_and_nuc)
 
     cell = ni.cell
-    if kpts is None:
-        kpts = np.zeros((1, 3))
-    else:
-        kpts = kpts.reshape(-1, 3)
+    kpts, _ = _normalize_kpts(ni.cell, kpts)
     dm_kpts = cp.asarray(dm_kpts, order='C')
     assert dm_kpts.ndim == 4
 
@@ -1961,7 +1949,7 @@ def _uks_exc_strain_deriv(ni, xc_code, dm_kpts, kpts=None, with_j=False, with_nu
 
     image_translations = _neighboring_image_translations(ni)
     disp = 1e-4
-    scaled_kpts = kpts.dot(cell.lattice_vectors().T)
+    scaled_kpts = kpts.kpts.dot(cell.lattice_vectors().T)
     rho1 = cp.empty((3, 3, 2, nvar, ngrids))
     for x in range(3):
         for y in range(3):
@@ -1993,8 +1981,28 @@ def _uks_exc_strain_deriv(ni, xc_code, dm_kpts, kpts=None, with_j=False, with_nu
                                      rho1_sf, grids, with_j, with_nuc)
     return out
 
+def _warn_multigrid_on_hip():
+    '''Advise against multigrid on ROCm/HIP (once per process).
+
+    On AMD the multigrid collocation kernels are currently slow -- frequently
+    slower than the default FFTDF path (the vxc->Fock collocation dominates the
+    runtime) -- and can hard-hang the GPU for sharp / short-range GTH
+    pseudopotentials (e.g. the semicore Mg pseudo in MgO). The internal
+    get_hcore optimization already falls back to FFTDF on HIP; this only warns
+    when a user explicitly selects multigrid.
+    '''
+    if BACKEND != 'hip':
+        return
+    warnings.warn(
+        'multigrid (v2) on ROCm/HIP: the collocation kernels are currently slow '
+        '(often slower than the default FFTDF path) and can hard-hang the GPU '
+        'for sharp / short-range GTH pseudopotentials (e.g. the semicore Mg '
+        'pseudo in MgO). The default FFTDF path is recommended on AMD.')
+
 class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
     def __init__(self, cell):
+        _warn_multigrid_on_hip()
+        assert BACKEND == 'cuda', 'multigrid_v2 requires the CUDA backend'
         self.cell = cell
         self.mesh = cell.mesh
         self.tasks = None
@@ -2026,15 +2034,9 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
 
     def nr_rks_fxc(self, cell, grids, xc_code, dm0, dms, hermi=0, fxc=None,
                    kpts=None, with_j=False):
-        if kpts is None:
-            kpts = np.zeros((1,3))
-        elif isinstance(kpts, KPoints):
+        if isinstance(kpts, KPoints):
             kpts = kpts.kpts_ibz
-
-        is_single_kpt = kpts.ndim == 1
-        if is_single_kpt:
-            kpts = kpts.reshape(1, 3)
-        assert kpts.ndim == 2
+        kpts, _ = _normalize_kpts(cell, kpts)
         assert dms.ndim == 4
         nset, nkpts, nao = dms.shape[:3]
         assert len(kpts) == nkpts
@@ -2093,15 +2095,9 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
 
     def nr_uks_fxc(self, cell, grids, xc_code, dm0, dms, hermi=0, fxc=None,
                    kpts=None, with_j=False):
-        if kpts is None:
-            kpts = np.zeros((1,3))
-        elif isinstance(kpts, KPoints):
+        if isinstance(kpts, KPoints):
             kpts = kpts.kpts_ibz
-
-        is_single_kpt = kpts.ndim == 1
-        if is_single_kpt:
-            kpts = kpts.reshape(1, 3)
-        assert kpts.ndim == 2
+        kpts, _ = _normalize_kpts(cell, kpts)
         assert dms.ndim == 5
         nset, nkpts, nao = dms.shape[1:4]
         assert len(kpts) == nkpts

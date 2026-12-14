@@ -12,6 +12,9 @@
 #  CUDA_SEPARABLE_COMPILATION ON)
 
 if (ENABLE_MULTIGRID_V2)
+if(USE_SYCL OR USE_HIP)
+  message(FATAL_ERROR "mgrid_v2 does not support SYCL or HIP. Configure with -DENABLE_MULTIGRID_V2=OFF.")
+endif()
 add_library(mgrid_v2 SHARED
         multigrid_v2/drivers.cu
         multigrid_v2/screen.cu
@@ -23,6 +26,8 @@ set_target_properties(mgrid_v2 PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}
         CUDA_SEPARABLE_COMPILATION ON
 )
+gpu4pyscf_configure_gpu_target(mgrid_v2)
+
 if(ENABLE_FP32_MULTIGRID)
   target_compile_definitions(mgrid_v2 PRIVATE GPU4PYSCF_ENABLE_FP32_MULTIGRID)
 endif()
@@ -51,3 +56,5 @@ set_target_properties(mgrid_v3 PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}
   CUDA_SEPARABLE_COMPILATION ON
 )
+
+gpu4pyscf_configure_gpu_target(mgrid_v3)

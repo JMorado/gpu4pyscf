@@ -23,9 +23,8 @@
 #include "utils.cuh"
 #include "aft_recursion.cuh"
 
-#define WARP_SIZE       32
-#define WARPS           8
 #define THREADS         256
+#define WARPS           (THREADS / MGRID_SUBGROUP_SIZE)
 #define NGV_PER_BLOCK   16
 #define DENSITY_WIDTH   16
 #define TILES_PER_BATCH 64
@@ -36,24 +35,30 @@
 __global__ static
 void orth_mgga_mat_kernel(double *out, cuDoubleComplex *vrhoG,
                           cuDoubleComplex *vtauG,
-                          PBCIntEnvVars envs, int64_t *bas_ij_idx,
+                          int64_t *bas_ij_idx,
                           double *G_bases, double *L_bases,
                           int *mesh_cum, int *nimgs_cum,
-                          int npair, int ntiles_x, int ntiles_y, int ntiles_z)
+                          int npair, int ntiles_x, int ntiles_y, int ntiles_z,
+                          PBCIntEnvVars envs)
 {
-    int thread_id = threadIdx.x;
+    setup_context();
+    int thread_id = threadIdx_x;
+    int pair_id = blockIdx_x % npair;
     int x_id = thread_id / NGV_PER_BLOCK;
     int Gv_id = thread_id % NGV_PER_BLOCK;
-    __shared__ int tile_batch;
-    int pair_id = blockIdx.x % npair;
+    DECLARE_SHARED(int, tile_batch);
     if (thread_id == 0) {
-        tile_batch = blockIdx.x / npair;
+        tile_batch = blockIdx_x / npair;
     }
-    __shared__ double gx[NGV_PER_BLOCK*3*2*(LMAX1+1)*(LMAX1+1)];
-    __shared__ int mesh_start[3];
-    __shared__ double vjR[NCART_MAX*NCART_MAX * WARPS];
-    __shared__ int ri, rj, li, lj;
-    __shared__ double ai, aj;
+    DECLARE_SHARED(double, gx, [NGV_PER_BLOCK*3*2*(LMAX1+1)*(LMAX1+1)]);
+    DECLARE_SHARED(int, mesh_start, [3]);
+    DECLARE_SHARED(double, vjR, [NCART_MAX*NCART_MAX * WARPS]);
+    DECLARE_SHARED(int, ri);
+    DECLARE_SHARED(int, rj);
+    DECLARE_SHARED(int, li);
+    DECLARE_SHARED(int, lj);
+    DECLARE_SHARED(double, ai);
+    DECLARE_SHARED(double, aj);
 
     int mesh_x = mesh_cum[1] - mesh_cum[0];
     int mesh_y = mesh_cum[2] - mesh_cum[1];
@@ -235,11 +240,11 @@ void orth_mgga_mat_kernel(double *out, cuDoubleComplex *vrhoG,
                     s += xyzR * vrho_R[n] - xyzI * vrho_I[n];
                 }
             }
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                s += __shfl_down_sync(0xffffffff, s, offset);
+            for (int offset = MGRID_SUBGROUP_SIZE/2; offset > 0; offset >>= 1) {
+                s += __shfl_down_sync(MGRID_FULL_MASK, s, offset, MGRID_SUBGROUP_SIZE);
             }
-            int lane = thread_id % WARP_SIZE;
-            int warp = thread_id / WARP_SIZE;
+            int lane = thread_id % MGRID_SUBGROUP_SIZE;
+            int warp = thread_id / MGRID_SUBGROUP_SIZE;
             if (lane == 0) {
                 vjR[warp + WARPS*(i*nfj+j)] += s;
             }
@@ -284,7 +289,7 @@ extern "C" {
 int orth_aft_mgga_mat(double *out, cuDoubleComplex *vrhoG, cuDoubleComplex *vtauG,
                       PBCIntEnvVars *envs, int64_t *bas_ij_idx,
                       double *G_bases, double *L_bases, int *mesh_cum,
-                      int *nimgs_cum, int *mesh, int npair)
+                      int *nimgs_cum, int *mesh, int npair, cudaStream_t stream)
 {
     int mesh_x = mesh[0];
     int mesh_y = mesh[1];
@@ -294,9 +299,12 @@ int orth_aft_mgga_mat(double *out, cuDoubleComplex *vrhoG, cuDoubleComplex *vtau
     int ntiles_z = (mesh_z + NGV_PER_BLOCK - 1) / NGV_PER_BLOCK;
     int ntiles = ntiles_x * ntiles_y * ntiles_z;
     int ntile_batch = (ntiles + TILES_PER_BATCH-1) / TILES_PER_BATCH;
-    orth_mgga_mat_kernel<<<ntile_batch*npair, THREADS>>>(
-        out, vrhoG, vtauG, *envs, bas_ij_idx, G_bases, L_bases,
-        mesh_cum, nimgs_cum, npair, ntiles_x, ntiles_y, ntiles_z);
+    auto threads = make_block(THREADS);
+    auto grids = make_grid(ntile_batch*npair);
+    LAUNCH_KERNEL( orth_mgga_mat_kernel, grids, threads, 0, stream,
+                    out, vrhoG, vtauG, bas_ij_idx, G_bases, L_bases,
+                    mesh_cum, nimgs_cum, npair, ntiles_x, ntiles_y,
+                    ntiles_z, *envs);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "CUDA Error in orth_mgga_mat_kernel: %s\n", cudaGetErrorString(err));

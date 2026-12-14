@@ -18,6 +18,7 @@ import sys
 import subprocess
 import re
 import glob
+import shutil
 
 from setuptools import setup, find_packages
 from setuptools.command.build_py import build_py
@@ -33,6 +34,20 @@ DOWNLOAD_URL = None
 CLASSIFIERS = None
 PLATFORMS = None
 
+# Backend selection is explicit and independent of installed toolkits.
+def build_backend():
+    backend = os.getenv('GPU4PYSCF_BACKEND', 'cuda').strip().lower()
+    if backend not in ('cuda', 'hip', 'sycl'):
+        raise ValueError('GPU4PYSCF_BACKEND must be cuda, hip, or sycl')
+    return backend
+
+
+def get_sycl_version():
+    icpx_out = subprocess.check_output(["icpx", "--version"]).decode('utf-8')
+    m = re.search(r"[0-9]+\.[0-9]+\.[0-9]+", icpx_out)
+    return m.group(0)
+
+
 def get_cuda_version():
     nvcc_out = subprocess.check_output(["nvcc", "--version"]).decode('utf-8')
     m = re.search(r"V[0-9]+.[0-9]+", nvcc_out)
@@ -42,6 +57,40 @@ def get_cuda_version():
         # code compiled by 12.4+ may not run on 12.1-12.3
         return major_version + '1'
     return major_version + 'x'
+
+def find_rocm_path():
+    """Best-effort location of a ROCm/HIP install (env first, then hipconfig)."""
+    for var in ('ROCM_PATH', 'ROCM_HOME', 'HIP_PATH'):
+        path = os.getenv(var)
+        if path and os.path.isdir(path):
+            return path
+    hipconfig = shutil.which('hipconfig')
+    if hipconfig:
+        try:
+            return subprocess.check_output([hipconfig, '-p']).decode('utf-8').strip()
+        except Exception:
+            pass
+    return None
+
+def get_rocm_version():
+    """ROCm major-version tag for the package name, e.g. '7x'. Best-effort."""
+    out = ''
+    hipconfig = shutil.which('hipconfig')
+    if hipconfig:
+        try:
+            out = subprocess.check_output([hipconfig, '--version']).decode('utf-8')
+        except Exception:
+            out = ''
+    m = re.search(r'(\d+)\.', out) or re.search(r'(\d+)\.\d+', find_rocm_path() or '')
+    return (m.group(1) + 'x') if m else 'x'
+
+def _hip_missing(summary, *hints):
+    """Build an actionable error for a missing HIP/ROCm build prerequisite."""
+    lines = ['', summary]
+    lines += [f'  * {h}' for h in hints]
+    lines.append('To build the NVIDIA/CUDA backend instead, set GPU4PYSCF_BACKEND=cuda.')
+    lines.append('')
+    return RuntimeError('\n'.join(lines))
 
 def get_version():
     topdir = os.path.abspath(os.path.join(__file__, '..'))
@@ -59,6 +108,8 @@ def get_version():
 
 VERSION = get_version()
 
+BACKEND = build_backend()
+
 
 class CMakeBuildPy(build_py):
     def run(self):
@@ -71,9 +122,16 @@ class CMakeBuildPy(build_py):
         src_dir = os.path.abspath(os.path.join(__file__, '..', 'gpu4pyscf', 'lib'))
         dest_dir = os.path.join(self.build_temp, 'gpu4pyscf')
         cmd = ['cmake', f'-S{src_dir}', f'-B{dest_dir}', '-DBUILD_LIBXC=OFF']
+        if BACKEND == 'hip':
+            cmd.extend(self._setup_hip_build())
         configure_args = os.getenv('CMAKE_CONFIGURE_ARGS')
         if configure_args:
             cmd.extend(configure_args.split(' '))
+        cmd.append(f'-DGPU4PYSCF_BACKEND={BACKEND}')
+        # CMake expands architecture presets for both setup.py and direct builds.
+        arch_var = f'{BACKEND.upper()}_ARCHITECTURES'
+        if os.getenv(arch_var):
+            cmd.append(f'-D{arch_var}={os.environ[arch_var]}')
         self.spawn(cmd)
 
         self.announce('Building binaries', level=3)
@@ -87,6 +145,51 @@ class CMakeBuildPy(build_py):
             self.spawn(cmd)
 
         super().run()
+
+    def _setup_hip_build(self):
+        """Environment and CMake flags for an AMD HIP/ROCm build.
+
+        Locate ROCm and export its paths. The GPU architecture is auto-detected
+        (rocm_agent_enumerator) or chosen with HIP_ARCHITECTURES. Missing prerequisites raise
+        an actionable error before CMake runs.
+        """
+        rocm_path = find_rocm_path()
+        if not rocm_path:
+            raise _hip_missing(
+                "AMD HIP/ROCm build selected, but no ROCm installation was found.",
+                "set ROCM_PATH to your ROCm root (the directory with bin/hipconfig),",
+                "or put 'hipconfig' on PATH,",
+                "or install ROCm: https://rocm.docs.amd.com")
+
+        os.environ.setdefault('ROCM_PATH', rocm_path)
+        os.environ.setdefault('ROCM_HOME', rocm_path)
+        os.environ.setdefault('HIP_PATH', rocm_path)
+        os.environ.setdefault('HIP_PLATFORM', 'amd')
+        bindir = os.path.join(rocm_path, 'bin')
+        os.environ['PATH'] = bindir + os.pathsep + os.environ.get('PATH', '')
+        libdirs = os.pathsep.join(os.path.join(rocm_path, d) for d in ('lib', 'lib64'))
+        os.environ['LD_LIBRARY_PATH'] = libdirs + os.pathsep + os.environ.get('LD_LIBRARY_PATH', '')
+
+        # HIP (clang++) compiler: honour CMAKE_HIP_COMPILER, else the ROCm LLVM
+        # clang++, else amdclang++ on PATH. Fail early with guidance -- CMake's
+        # own "no CMAKE_HIP_COMPILER could be found" error is cryptic.
+        hip_compiler = os.getenv('CMAKE_HIP_COMPILER') \
+            or os.path.join(rocm_path, 'llvm', 'bin', 'clang++')
+        if not os.path.exists(hip_compiler):
+            hip_compiler = shutil.which('amdclang++') or hip_compiler
+        if not os.path.exists(hip_compiler):
+            raise _hip_missing(
+                f"HIP compiler not found (looked for '{hip_compiler}').",
+                "install the ROCm LLVM/clang toolchain,",
+                "or set CMAKE_HIP_COMPILER to a HIP-capable clang++ "
+                "(e.g. $ROCM_PATH/llvm/bin/clang++)")
+        args = [f'-DCMAKE_HIP_COMPILER={hip_compiler}']
+
+        # Default to an optimized Release build (overridable via
+        # CMAKE_CONFIGURE_ARGS="-DCMAKE_BUILD_TYPE=...", which is appended later).
+        args.append('-DCMAKE_BUILD_TYPE=Release')
+
+        return args
 
 # build_py will produce plat_name = 'any'. Patch the bdist_wheel to change the
 # platform tag because the C extensions are platform dependent.
@@ -111,13 +214,44 @@ try:
 except ImportError:
     pass
 
-package_name = NAME
-if 'sdist' in sys.argv:
-    CUDA_VERSION = '12x'
+if any(arg in sys.argv for arg in ('--help', '-h', '--help-commands')):
+    # Help needs no backend dependencies or installed GPU toolkit.
+    package_name = NAME
+    install_requires = []
+elif 'sdist' in sys.argv:
+    # Source releases declare common dependencies without probing a GPU toolkit.
+    package_name = NAME
+    install_requires = [
+        'pyscf>=2.8.0',
+        'geometric',
+        'packaging',
+    ]
+elif BACKEND == 'sycl':
+    package_name = NAME + '-sycl' + get_sycl_version()
+    install_requires = ['pyscf>=2.8.0', 'dpnp', 'geometric', 'packaging']
+elif BACKEND == 'hip':
+    # AMD ROCm/HIP build. CuPy for ROCm and (optionally) PyTorch-ROCm are
+    # provided by the environment -- there is no cupy-rocm / gpu4pyscf-libxc-rocm
+    # wheel to depend on -- so only the backend-agnostic requirements are declared.
+    package_name = NAME + '-rocm' + get_rocm_version()
+    install_requires = [
+        'pyscf>=2.8.0',
+        'geometric',
+        'packaging',
+    ]
 else:
+    # NVIDIA CUDA build.
+    package_name = NAME
     CUDA_VERSION = get_cuda_version()
     if os.getenv('GPU4PYSCF_BUILD_CUDA_WHEEL'):
         package_name = NAME + '-cuda' + CUDA_VERSION
+    install_requires = [
+        'pyscf>=2.8.0',
+        f'cupy-cuda{CUDA_VERSION}>=13.0,!=13.4.0', # Due to expm in cupyx.scipy.linalg and cutensor 2.0
+        'geometric',
+        f'gpu4pyscf-libxc-cuda{CUDA_VERSION}>=0.8.1',
+        'packaging',
+    ]
 
 setup(
     name=package_name,
@@ -132,18 +266,12 @@ setup(
     include_package_data=True,  # include everything in source control
     packages=find_packages(exclude=['*test*', '*examples*', '*docker*']),
     tests_require=[
-        "pytest==7.2.0",
+        "pytest==9.0.3",
         "pytest-cov==4.0.0",
         "pytest-cover==3.0.0",
         "pytest-coverage==0.0",
     ],
     cmdclass={'build_py': CMakeBuildPy},
-    extras_require={'dispersion': ['pyscf-dispersion']},
-    install_requires=[
-        'pyscf>=2.8.0',
-        f'cupy-cuda{CUDA_VERSION}>=13.0,!=13.4.0', # Due to expm in cupyx.scipy.linalg and cutensor 2.0
-        'geometric',
-        f'gpu4pyscf-libxc-cuda{CUDA_VERSION}>=0.8.1',
-        'packaging',
-    ]
+    extras_require={'dispersion': ['pyscf-dispersion>=1.7.0']},
+    install_requires=install_requires,
 )

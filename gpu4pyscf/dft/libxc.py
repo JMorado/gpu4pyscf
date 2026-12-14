@@ -20,6 +20,7 @@ from ctypes import POINTER
 # Note: gpu4pyscf relies on pyscf.dft.libxc for parsing XC functionals (e.g. parse_xc),
 # which uses pyscf.scf.dispersion.parse_dft. The local gpu4pyscf.scf.dispersion.parse_dft is not used here.
 from pyscf.dft import libxc as libxc_cpu
+from gpu4pyscf import BACKEND
 from gpu4pyscf.dft.libxc_structs import xc_lda_out_params, xc_gga_out_params, xc_mgga_out_params
 from gpu4pyscf.lib.utils import load_library
 from gpu4pyscf.dft import libxc_structs
@@ -32,28 +33,44 @@ is_nlc           = libxc_cpu.is_nlc
 is_hybrid_xc     = libxc_cpu.is_hybrid_xc
 test_deriv_order = libxc_cpu.test_deriv_order
 
-_libxc = load_library('libxc', path='gpu4pyscf/lib/deps/lib')
+_libxc = None
+__version__ = 'libXC not available'
+
+if BACKEND != 'hip':
+    _libxc = load_library('libxc', path='gpu4pyscf/lib/deps/lib')
+    _libxc.xc_version_string.restype = ctypes.c_char_p
+    _libxc_version = _libxc.xc_version_string().decode()
+    __version__ = _libxc_version + ' (CUDA)'
+
+else:
+    # ROCm/HIP builds do not include the CUDA libXC fork. Keep libXC optional
+    # there so XC is evaluated on CPU via PySCF's libXC (see below); a missing
+    # libXC remains a hard error on CUDA.
+    import warnings
+    warnings.warn(
+        "GPU libXC is not available on ROCm/HIP; XC functionals are "
+        "evaluated on CPU via PySCF's libXC."
+    )
 
 libgdft = load_library('libgdft')
 libgdft.GDFT_xc_lda.argtypes = (
     ctypes.c_void_p,
-    ctypes.c_void_p,
     ctypes.c_int,
     ctypes.c_void_p,
     POINTER(xc_lda_out_params),
-    POINTER(xc_lda_out_params))
+    POINTER(xc_lda_out_params),
+    ctypes.c_void_p)
 
 libgdft.GDFT_xc_gga.argtypes = (
-    ctypes.c_void_p,
     ctypes.c_void_p,
     ctypes.c_int,
     ctypes.c_void_p,
     ctypes.c_void_p,
     POINTER(xc_gga_out_params),
-    POINTER(xc_gga_out_params))
+    POINTER(xc_gga_out_params),
+    ctypes.c_void_p)
 
 libgdft.GDFT_xc_mgga.argtypes = (
-    ctypes.c_void_p,
     ctypes.c_void_p,
     ctypes.c_int,
     ctypes.c_void_p,
@@ -61,17 +78,8 @@ libgdft.GDFT_xc_mgga.argtypes = (
     ctypes.c_void_p,
     ctypes.c_void_p,
     POINTER(xc_mgga_out_params),
-    POINTER(xc_mgga_out_params))
-
-_libxc.xc_version_string.restype = ctypes.c_char_p
-_libxc_version = _libxc.xc_version_string().decode()
-__version__ = _libxc_version + ' (CUDA)'
-# The packaged 7.0.0 fork inserts params_size before the four thresholds.
-# Select the layout before binding xc_func_alloc and the other C functions.
-if _libxc_version == '7.0.0':
-    xc_func_type = libxc_structs.xc_func_type_700
-else:
-    xc_func_type = libxc_structs.xc_func_type
+    POINTER(xc_mgga_out_params),
+    ctypes.c_void_p)
 
 LDA_OUTPUT_LABELS = [
                 "zk",       # 1, 1
@@ -110,28 +118,25 @@ MGGA_OUTPUT_LABELS =         [
                 "v4lapl2tau2", "v4lapltau3", "v4tau4"
             ]
 
-def _check_arrays(current_arrays, fields, sizes, factor, required):
-    """
-    A specialized function built to construct and check the sizes of arrays given to the LibXCFunctional class.
-    """
-    # Nothing supplied so we build it out
-    if current_arrays is None:
-        current_arrays = {}
+# Set from the device library below when it advertises a limit; None means
+# "no limit reported", i.e. the device path handles every order it advertises.
+MAX_DERIV_ORDER = None
 
-    if not required:
-        return current_arrays
-
-    for label in fields:
-        size = sizes[label]
-        # [0] for output, [1] for temporary storage
-        current_arrays[label] = cupy.empty((2, factor, size), dtype=np.float64)
-
-    return current_arrays
-
-class _xcfun(ctypes.Structure):
-    pass
+# Highest derivative order the device library implements. The CUDA libxc
+# build handles every order it advertises, so it does not export this
+# symbol; the SYCL ExchCXX shim stops at fxc and does. Anything beyond it
+# is routed to PySCF's CPU libxc by XCfun.on_gpu below.
+if BACKEND == 'sycl':
+    _libxc.xc_device_max_deriv_order.restype = ctypes.c_int
+    MAX_DERIV_ORDER = _libxc.xc_device_max_deriv_order()
 
 if _libxc is not None:
+    # The packaged 7.0.0 fork inserts params_size before the four thresholds.
+    # Select the layout before binding xc_func_alloc and the other C functions.
+    if _libxc_version == '7.0.0':
+        xc_func_type = libxc_structs.xc_func_type_700
+    else:
+        xc_func_type = libxc_structs.xc_func_type
     _xc_func_p = ctypes.POINTER(xc_func_type)
     _libxc.xc_func_alloc.restype = _xc_func_p
     _libxc.xc_func_init.argtypes = (_xc_func_p, ctypes.c_int, ctypes.c_int)
@@ -153,7 +158,35 @@ if _libxc is not None:
         if xc_name in libxc_cpu.XC_CODES:
             assert libxc_cpu.XC_CODES[xc_name] == xc_id, \
                     'Libxc for PySCF and GPU4PySCF incompatible'
+else:
+    # No GPU libXC available (e.g. on ROCm/HIP, where the CUDA libXC fork is not
+    # built). Leave the GPU functional tables empty so every functional reports
+    # on_gpu=False; XC is then evaluated on CPU via PySCF's libXC (see the
+    # eval_xc_eff fallback in numint), while the rest of DFT stays on GPU.
+    XC_IDS = np.zeros(0, dtype=np.int32)
+    XC_CODES = {}
 
+
+def _check_arrays(current_arrays, fields, sizes, factor, required):
+    """
+    A specialized function built to construct and check the sizes of arrays given to the LibXCFunctional class.
+    """
+    # Nothing supplied so we build it out
+    if current_arrays is None:
+        current_arrays = {}
+
+    if not required:
+        return current_arrays
+
+    for label in fields:
+        size = sizes[label]
+        # [0] for output, [1] for temporary storage
+        current_arrays[label] = cupy.empty((2, factor, size), dtype=np.float64)
+
+    return current_arrays
+
+class _xcfun(ctypes.Structure):
+    pass
 
 def _has_omega(func):
     info = ctypes.cast(func.contents.info, ctypes.c_void_p)
@@ -170,6 +203,15 @@ def _set_omega(func, omega):
         if _has_omega(func_aux[i]):
             _libxc.xc_func_set_ext_params_name(func_aux[i], b'_omega', omega)
 
+def _can_set_omega(func):
+    '''True if omega is a runtime ext param of func or one of its components.
+    Real libxc always exposes _omega for range-separated functionals; the SYCL
+    ExchCXX shim reports none because ExchCXX fixes omega at construction.'''
+    if _has_omega(func):
+        return True
+    func_aux = ctypes.cast(func.contents.xc_func_type, POINTER(_xc_func_p))
+    return any(_has_omega(func_aux[i]) for i in range(func.contents.n_func_aux))
+
 class XCfun:
     def __init__(self, xc, spin, omega=0):
         self.spin = spin
@@ -185,6 +227,16 @@ class XCfun:
             self.on_gpu = xc in XC_IDS
             self.func_id = xc
         self._family = libxc_cpu.xc_type(xc)
+
+        if omega != 0 and BACKEND == 'sycl':
+            # SYCL only: the device library (ExchCXX) fixes omega at
+            # construction and cannot change it at runtime. Fall back
+            # to CPU libxc, which honours omega, instead of silently
+            # evaluating with the default omega (numint routes
+            # on_gpu=False functionals to pyscf's CPU libxc).
+            default_omega = libxc_cpu.rsh_coeff(self.func_id)[0]
+            if omega != default_omega:
+                self.on_gpu = False
 
         self.xc_func = None
         if self.on_gpu:
@@ -215,6 +267,10 @@ class XCfun:
     def compute(self, inp, output=None, do_exc=True, do_vxc=True, do_fxc=False, do_kxc=False, do_lxc=False):
         assert not do_lxc
         assert self.on_gpu
+        stream = cupy.cuda.get_current_stream().ptr
+        if BACKEND != 'sycl':
+            # SYCL: the shim's single in-order master queue is the default stream.
+            assert stream == 0, 'libxc CUDA evaluation requires the default stream'
 
         if isinstance(inp, cupy.ndarray):
             inp = {"rho": cupy.asarray(inp, dtype=cupy.double)}
@@ -246,14 +302,13 @@ class XCfun:
                 if array is not None:
                     setattr(out_params, label, array[0].data.ptr)
                     setattr(buf_params, label, array[1].data.ptr)
-            stream = cupy.cuda.get_current_stream()
             err = libgdft.GDFT_xc_lda(
-                stream.ptr,
                 self.xc_func,
                 npoints,
                 inp['rho'].data.ptr,
                 ctypes.byref(out_params),
-                ctypes.byref(buf_params)
+                ctypes.byref(buf_params),
+                stream
             )
             if err != 0:
                 raise RuntimeError('Failed in xc_gga')
@@ -274,15 +329,14 @@ class XCfun:
                     setattr(out_params, label, array[0].data.ptr)
                     setattr(buf_params, label, array[1].data.ptr)
 
-            stream = cupy.cuda.get_current_stream()
             err = libgdft.GDFT_xc_gga(
-                stream.ptr,
                 self.xc_func,
                 npoints,
                 inp['rho'].data.ptr,
                 inp['sigma'].data.ptr,
                 ctypes.byref(out_params),
-                ctypes.byref(buf_params)
+                ctypes.byref(buf_params),
+                stream
             )
             if err != 0:
                 raise RuntimeError('Failed in xc_gga')
@@ -303,10 +357,8 @@ class XCfun:
                 if array is not None:
                     setattr(out_params, label, array[0].data.ptr)
                     setattr(buf_params, label, array[1].data.ptr)
-            stream = cupy.cuda.get_current_stream()
             lapl = cupy.empty(0)
             err = libgdft.GDFT_xc_mgga(
-                stream.ptr,
                 self.xc_func,
                 npoints,
                 inp['rho'].data.ptr,
@@ -314,7 +366,8 @@ class XCfun:
                 lapl.data.ptr,
                 inp['tau'].data.ptr,
                 ctypes.byref(out_params),
-                ctypes.byref(buf_params)
+                ctypes.byref(buf_params),
+                stream
             )
             if err != 0:
                 raise RuntimeError('Failed in xc_mgga')

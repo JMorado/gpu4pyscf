@@ -34,19 +34,24 @@ void rys_vjk_ip1_kernel(RysIntEnvVars envs, JKMatrix jk, BoundsInfo bounds,
                         float *s_cond_ij, float *s_cond_kl, float *diffuse_exps,
                         uint32_t *pool, int *head, int nf, int reserved_shm_size)
 {
-    int sq_id = threadIdx.x;
-    int nsq_per_block = blockDim.x;
-    int gout_id = threadIdx.y;
-    int gout_stride = blockDim.y;
-    uint32_t *bas_kl_idx = pool + blockIdx.x * QUEUE_DEPTH;
-    extern __shared__ double shared_memory[];
-    __shared__ int ntasks, pair_ij, pair_kl0;
-    __shared__ int ish, jsh;
-    __shared__ double ri[3];
-    __shared__ double rjri[3];
-    __shared__ double aij_cache[3];
-    __shared__ int expi;
-    __shared__ int expj;
+    setup_context();
+    DECLARE_SHARED(int, ntasks);
+    DECLARE_SHARED(int, pair_ij);
+    DECLARE_SHARED(int, pair_kl0);
+    DECLARE_SHARED(int, ish);
+    DECLARE_SHARED(int, jsh);
+    DECLARE_SHARED(double, ri, [3]);
+    DECLARE_SHARED(double, rjri, [3]);
+    DECLARE_SHARED(double, aij_cache, [3]);
+    DECLARE_SHARED(int, expi);
+    DECLARE_SHARED(int, expj);
+    DYNAMIC_SHARED_PTR(double, shared_memory);
+
+    int sq_id = threadIdx_x;
+    int nsq_per_block = blockDim_x;
+    int gout_id = threadIdx_y;
+    int gout_stride = blockDim_y;
+    uint32_t *bas_kl_idx = pool + blockIdx_x * QUEUE_DEPTH;
 
     int t_id = gout_id * nsq_per_block + sq_id;
     int threads = nsq_per_block * gout_stride;
@@ -356,20 +361,27 @@ void rys_ejk_ip1_kernel(RysIntEnvVars envs, JKEnergy jk, BoundsInfo bounds,
                         uint32_t *pool, int *head, double *dd_pool, int nf,
                         int reserved_shm_size)
 {
-    int sq_id = threadIdx.x;
-    int nsq_per_block = blockDim.x;
-    int gout_id = threadIdx.y;
-    int gout_stride = blockDim.y;
-    uint32_t *bas_kl_idx = pool + blockIdx.x * QUEUE_DEPTH;
-    double *dd_cache = dd_pool + blockIdx.x * nf * blockDim.x + sq_id;
-    extern __shared__ double shared_memory[];
-    __shared__ int ntasks, pair_ij, pair_kl0;
-    __shared__ int ish, jsh;
-    __shared__ int i0, j0;
-    __shared__ double ri[3];
-    __shared__ double rjri[3];
-    __shared__ double aij_cache[2];
-    __shared__ int expi, expj;
+    setup_context();
+    DECLARE_SHARED(int, ntasks);
+    DECLARE_SHARED(int, pair_ij);
+    DECLARE_SHARED(int, pair_kl0);
+    DECLARE_SHARED(int, ish);
+    DECLARE_SHARED(int, jsh);
+    DECLARE_SHARED(int, i0);
+    DECLARE_SHARED(int, j0);
+    DECLARE_SHARED(double, ri, [3]);
+    DECLARE_SHARED(double, rjri, [3]);
+    DECLARE_SHARED(double, aij_cache, [2]);
+    DECLARE_SHARED(int, expi);
+    DECLARE_SHARED(int, expj);
+    DYNAMIC_SHARED_PTR(double, shared_memory);
+
+    int sq_id = threadIdx_x;
+    int nsq_per_block = blockDim_x;
+    int gout_id = threadIdx_y;
+    int gout_stride = blockDim_y;
+    uint32_t *bas_kl_idx = pool + blockIdx_x * QUEUE_DEPTH;
+    double *dd_cache = dd_pool + blockIdx_x * nf * blockDim_x + sq_id;
 
     int t_id = gout_id * nsq_per_block + sq_id;
     int threads = nsq_per_block * gout_stride;
@@ -764,20 +776,27 @@ void rys_ejk_ip1_multidm_kernel(RysIntEnvVars envs, JKEnergy jk, BoundsInfo boun
                              uint32_t *pool, int *head, double *dd_pool,
                              int dd_cache_size, int nf, int reserved_shm_size)
 {
-    int sq_id = threadIdx.x;
-    int nsq_per_block = blockDim.x;
-    int gout_id = threadIdx.y;
-    int gout_stride = blockDim.y;
-    uint32_t *bas_kl_idx = pool + blockIdx.x * QUEUE_DEPTH;
-    double *dd_cache = dd_pool + blockIdx.x * dd_cache_size + sq_id;
-    extern __shared__ double shared_memory[];
-    __shared__ int ntasks, pair_ij, pair_kl0;
-    __shared__ int ish, jsh;
-    __shared__ int i0, j0;
-    __shared__ double ri[3];
-    __shared__ double rjri[3];
-    __shared__ double aij_cache[2];
-    __shared__ int expi, expj;
+    setup_context();
+    DECLARE_SHARED(int, ntasks);
+    DECLARE_SHARED(int, pair_ij);
+    DECLARE_SHARED(int, pair_kl0);
+    DECLARE_SHARED(int, ish);
+    DECLARE_SHARED(int, jsh);
+    DECLARE_SHARED(int, i0);
+    DECLARE_SHARED(int, j0);
+    DECLARE_SHARED(double, ri, [3]);
+    DECLARE_SHARED(double, rjri, [3]);
+    DECLARE_SHARED(double, aij_cache, [2]);
+    DECLARE_SHARED(int, expi);
+    DECLARE_SHARED(int, expj);
+    DYNAMIC_SHARED_PTR(double, shared_memory);
+
+    int sq_id = threadIdx_x;
+    int nsq_per_block = blockDim_x;
+    int gout_id = threadIdx_y;
+    int gout_stride = blockDim_y;
+    uint32_t *bas_kl_idx = pool + blockIdx_x * QUEUE_DEPTH;
+    double *dd_cache = dd_pool + blockIdx_x * dd_cache_size + sq_id;
 
     int t_id = gout_id * nsq_per_block + sq_id;
     int threads = nsq_per_block * gout_stride;
@@ -1225,26 +1244,33 @@ while (1) {
 
 __global__ static
 void rys_ejk_ip1_sum_kernel(RysIntEnvVars envs, JKEnergy jk, BoundsInfo bounds,
-                             double *j_factor, double *k_factor, double *dm1, double *dm2,
-                             float *q_cond_ij, float *q_cond_kl, float dm_penalty,
-                             float *s_cond_ij, float *s_cond_kl, float *diffuse_exps,
-                             uint32_t *pool, int *head, double *dd_pool,
-                             int dd_cache_size, int nf, int reserved_shm_size)
+                            double *j_factor, double *k_factor, double *dm1, double *dm2,
+                            float *q_cond_ij, float *q_cond_kl, float dm_penalty,
+                            float *s_cond_ij, float *s_cond_kl, float *diffuse_exps,
+                            uint32_t *pool, int *head, double *dd_pool,
+                            int dd_cache_size, int nf, int reserved_shm_size)
 {
-    int sq_id = threadIdx.x;
-    int nsq_per_block = blockDim.x;
-    int gout_id = threadIdx.y;
-    int gout_stride = blockDim.y;
-    uint32_t *bas_kl_idx = pool + blockIdx.x * QUEUE_DEPTH;
-    double *dd_cache = dd_pool + blockIdx.x * dd_cache_size + sq_id;
-    extern __shared__ double shared_memory[];
-    __shared__ int ntasks, pair_ij, pair_kl0;
-    __shared__ int ish, jsh;
-    __shared__ int i0, j0;
-    __shared__ double ri[3];
-    __shared__ double rjri[3];
-    __shared__ double aij_cache[2];
-    __shared__ int expi, expj;
+    setup_context();
+    DECLARE_SHARED(int, ntasks);
+    DECLARE_SHARED(int, pair_ij);
+    DECLARE_SHARED(int, pair_kl0);
+    DECLARE_SHARED(int, ish);
+    DECLARE_SHARED(int, jsh);
+    DECLARE_SHARED(int, i0);
+    DECLARE_SHARED(int, j0);
+    DECLARE_SHARED(double, ri, [3]);
+    DECLARE_SHARED(double, rjri, [3]);
+    DECLARE_SHARED(double, aij_cache, [2]);
+    DECLARE_SHARED(int, expi);
+    DECLARE_SHARED(int, expj);
+    DYNAMIC_SHARED_PTR(double, shared_memory);
+
+    int sq_id = threadIdx_x;
+    int nsq_per_block = blockDim_x;
+    int gout_id = threadIdx_y;
+    int gout_stride = blockDim_y;
+    uint32_t *bas_kl_idx = pool + blockIdx_x * QUEUE_DEPTH;
+    double *dd_cache = dd_pool + blockIdx_x * dd_cache_size + sq_id;
 
     int t_id = gout_id * nsq_per_block + sq_id;
     int threads = nsq_per_block * gout_stride;
@@ -1646,12 +1672,12 @@ while (1) {
 extern int rys_vjk_ip1_unrolled(RysIntEnvVars *envs, JKMatrix *jk, BoundsInfo *bounds,
                                 float *q_cond_ij, float *q_cond_kl, float dm_penalty,
                                 float *s_cond_ij, float *s_cond_kl, float *diffuse_exps,
-                                uint32_t *pool, int *head, int workers);
+                                uint32_t *pool, int *head, int workers, cudaStream_t stream);
 
 extern int rys_ejk_ip1_unrolled(RysIntEnvVars *envs, JKEnergy *jk, BoundsInfo *bounds,
                                 float *q_cond_ij, float *q_cond_kl, float dm_penalty,
                                 float *s_cond_ij, float *s_cond_kl, float *diffuse_exps,
-                                uint32_t *pool, double *dd_pool, int *head, int workers);
+                                uint32_t *pool, double *dd_pool, int *head, int workers, cudaStream_t stream);
 
 extern "C" {
 int RYS_build_jk_ip1(double *vj, double *vk, double *dm, int n_dm, int nao, int atom_offset,
@@ -1661,7 +1687,7 @@ int RYS_build_jk_ip1(double *vj, double *vk, double *dm, int n_dm, int nao, int 
                      uint32_t *pair_ij_mapping, uint32_t *pair_kl_mapping,
                      float *q_cond_ij, float *q_cond_kl, float *s_cond_ij, float *s_cond_kl,
                      float *diffuse_exps, float *dm_cond, float cutoff, float dm_penalty,
-                     uint32_t *pool, int *bas, double *env)
+                     uint32_t *pool, int *bas, double *env, cudaStream_t stream)
 {
     int ish0 = shls_slice[0];
     int jsh0 = shls_slice[2];
@@ -1700,18 +1726,19 @@ int RYS_build_jk_ip1(double *vj, double *vk, double *dm, int n_dm, int nao, int 
     cudaGetDeviceProperties(&prop, 0);
     int workers = prop.multiProcessorCount;
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
-    cudaMemset(head, 0, sizeof(int));
+    cudaMemsetAsync(head, 0, sizeof(int), stream);
 
     if (!rys_vjk_ip1_unrolled(&envs, &jk, &bounds, q_cond_ij, q_cond_kl, dm_penalty,
-                              s_cond_ij, s_cond_kl, diffuse_exps, pool, head, workers)) {
+                              s_cond_ij, s_cond_kl, diffuse_exps, pool, head, workers, stream)) {
         int nf = nfi * nfj * nfk * nfl;
         int quartets_per_block = scheme[0];
         int gout_stride = scheme[1];
         int ij_prims = iprim * jprim;
-        dim3 threads(quartets_per_block, gout_stride);
         int reserved_shm_size = (nroots*2 + g_size*3 + 6) * quartets_per_block;
         int buflen = reserved_shm_size + ij_prims;
         buflen *= sizeof(double);
+        auto blocks = make_grid(workers, 1);
+        auto threads = make_block(quartets_per_block, gout_stride);
         if (buflen > 48000) {
             cudaFuncSetAttribute(rys_vjk_ip1_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, buflen);
             cudaError_t err = cudaGetLastError();
@@ -1721,7 +1748,7 @@ int RYS_build_jk_ip1(double *vj, double *vk, double *dm, int n_dm, int nao, int 
                 return 1;
             }
         }
-        rys_vjk_ip1_kernel<<<workers, threads, buflen>>>(
+        LAUNCH_KERNEL( rys_vjk_ip1_kernel, blocks, threads, buflen, stream,
             envs, jk, bounds, q_cond_ij, q_cond_kl, dm_penalty,
             s_cond_ij, s_cond_kl, diffuse_exps, pool, head, nf,
             reserved_shm_size);
@@ -1748,7 +1775,7 @@ int RYS_per_atom_jk_ip1(double *ejk, double j_factor, double k_factor,
                         float *q_cond_ij, float *q_cond_kl, float *s_cond_ij, float *s_cond_kl,
                         float *diffuse_exps, float *dm_cond, float cutoff, float dm_penalty,
                         uint32_t *pool, double *dd_pool,
-                        int *atm, int natm, int *bas, int nbas, double *env)
+                        int *atm, int natm, int *bas, int nbas, double *env, cudaStream_t stream)
 {
     int ish0 = shls_slice[0];
     int jsh0 = shls_slice[2];
@@ -1795,18 +1822,19 @@ int RYS_per_atom_jk_ip1(double *ejk, double j_factor, double k_factor,
     cudaGetDeviceProperties(&prop, 0);
     int workers = prop.multiProcessorCount;
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
-    cudaMemset(head, 0, sizeof(int));
+    cudaMemsetAsync(head, 0, sizeof(int), stream);
 
     if (!rys_ejk_ip1_unrolled(&envs, &jk, &bounds, q_cond_ij, q_cond_kl, dm_penalty,
-                              s_cond_ij, s_cond_kl, diffuse_exps, pool, dd_pool, head, workers)) {
+                              s_cond_ij, s_cond_kl, diffuse_exps, pool, dd_pool, head, workers, stream)) {
         int nf = nfi * nfj * nfk * nfl;
         int quartets_per_block = scheme[0];
         int gout_stride = scheme[1];
         int ij_prims = iprim * jprim;
-        dim3 threads(quartets_per_block, gout_stride);
         int buflen = (nroots*2 + g_size*3 + 6) * quartets_per_block;
         int reserved_shm_size = max(buflen, 6*gout_stride*quartets_per_block);
         buflen = (reserved_shm_size + ij_prims)*sizeof(double);
+        auto blocks = make_grid(workers, 1);
+        auto threads = make_block(quartets_per_block, gout_stride);
         if (buflen > 48000) {
             cudaFuncSetAttribute(rys_ejk_ip1_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, buflen);
             cudaError_t err = cudaGetLastError();
@@ -1816,7 +1844,7 @@ int RYS_per_atom_jk_ip1(double *ejk, double j_factor, double k_factor,
                 return 1;
             }
         }
-        rys_ejk_ip1_kernel<<<workers, threads, buflen>>>(
+        LAUNCH_KERNEL( rys_ejk_ip1_kernel, blocks, threads, buflen, stream,
             envs, jk, bounds, q_cond_ij, q_cond_kl, dm_penalty,
             s_cond_ij, s_cond_kl, diffuse_exps, pool, head, dd_pool, nf,
             reserved_shm_size);
@@ -1845,7 +1873,7 @@ int RYS_per_atom_jk_ip1_multidm(double *ejk, double *j_factor, double *j_factor_
                         float *q_cond_ij, float *q_cond_kl, float *s_cond_ij, float *s_cond_kl,
                         float *diffuse_exps, float *dm_cond, float cutoff, float dm_penalty,
                         uint32_t *pool, double *dd_pool, int dd_cache_size,
-                        int *atm, int natm, int *bas, int nbas, double *env)
+                        int *atm, int natm, int *bas, int nbas, double *env, cudaStream_t stream)
 {
     int ish0 = shls_slice[0];
     int jsh0 = shls_slice[2];
@@ -1884,15 +1912,16 @@ int RYS_per_atom_jk_ip1_multidm(double *ejk, double *j_factor, double *j_factor_
     cudaGetDeviceProperties(&prop, 0);
     int workers = prop.multiProcessorCount;
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
-    cudaMemset(head, 0, n_dm*sizeof(int));
+    cudaMemsetAsync(head, 0, n_dm*sizeof(int), stream);
 
     int quartets_per_block = scheme[0];
     int gout_stride = scheme[1];
     int ij_prims = iprim * jprim;
-    dim3 threads(quartets_per_block, gout_stride);
     int buflen = (nroots*2 + g_size*3 + 6) * quartets_per_block;
     int reserved_shm_size = max(buflen, 6*gout_stride*quartets_per_block);
     buflen = (reserved_shm_size + ij_prims)*sizeof(double);
+        auto blocks = make_grid(workers, 1);
+        auto threads = make_block(quartets_per_block, gout_stride);
     if (buflen > 48000) {
         cudaFuncSetAttribute(rys_ejk_ip1_multidm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, buflen);
         cudaError_t err = cudaGetLastError();
@@ -1917,10 +1946,10 @@ int RYS_per_atom_jk_ip1_multidm(double *ejk, double *j_factor, double *j_factor_
                 jk.k_factor = 1.; // ensure not dropping by schwarz screening
             }
         }
-        rys_ejk_ip1_multidm_kernel<<<workers, threads, buflen>>>(
-                envs, jk, bounds, j_factor+n, k_factor+n, dm1+n*nao2, dm2+n*nao2,
-                q_cond_ij, q_cond_kl, dm_penalty, s_cond_ij, s_cond_kl, diffuse_exps,
-                pool, head, dd_pool, dd_cache_size, nf, reserved_shm_size);
+        LAUNCH_KERNEL( rys_ejk_ip1_multidm_kernel, blocks, threads, buflen, stream,
+            envs, jk, bounds, j_factor+n, k_factor+n, dm1+n*nao2, dm2+n*nao2,
+            q_cond_ij, q_cond_kl, dm_penalty, s_cond_ij, s_cond_kl, diffuse_exps,
+            pool, head, dd_pool, dd_cache_size, nf, reserved_shm_size);
         head++;
     }
     cudaError_t err = cudaGetLastError();
@@ -1944,7 +1973,7 @@ int RYS_per_atom_jk_ip1_sum(double *ejk, double *j_factor, double *j_factor_cpu,
                         float *q_cond_ij, float *q_cond_kl, float *s_cond_ij, float *s_cond_kl,
                         float *diffuse_exps, float *dm_cond, float cutoff, float dm_penalty,
                         uint32_t *pool, double *dd_pool, int dd_cache_size,
-                        int *atm, int natm, int *bas, int nbas, double *env)
+                        int *atm, int natm, int *bas, int nbas, double *env, cudaStream_t stream)
 {
     int ish0 = shls_slice[0];
     int jsh0 = shls_slice[2];
@@ -1984,15 +2013,16 @@ int RYS_per_atom_jk_ip1_sum(double *ejk, double *j_factor, double *j_factor_cpu,
     cudaGetDeviceProperties(&prop, 0);
     int workers = prop.multiProcessorCount;
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
-    cudaMemset(head, 0, sizeof(int));
+    cudaMemsetAsync(head, 0, sizeof(int), stream);
 
     int quartets_per_block = scheme[0];
     int gout_stride = scheme[1];
     int ij_prims = iprim * jprim;
-    dim3 threads(quartets_per_block, gout_stride);
     int buflen = (nroots*2 + g_size*3 + 6) * quartets_per_block;
     int reserved_shm_size = max(buflen, 6*gout_stride*quartets_per_block);
     buflen = (reserved_shm_size + ij_prims)*sizeof(double);
+    auto blocks = make_grid(workers, 1);
+    auto threads = make_block(quartets_per_block, gout_stride);
     if (buflen > 48000) {
         cudaFuncSetAttribute(rys_ejk_ip1_sum_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, buflen);
         cudaError_t err = cudaGetLastError();
@@ -2010,10 +2040,10 @@ int RYS_per_atom_jk_ip1_sum(double *ejk, double *j_factor, double *j_factor_cpu,
             jk.k_factor = 1.; // ensure not dropping by schwarz screening
         }
     }
-    rys_ejk_ip1_sum_kernel<<<workers, threads, buflen>>>(
-            envs, jk, bounds, j_factor, k_factor, dm1, dm2,
-            q_cond_ij, q_cond_kl, dm_penalty, s_cond_ij, s_cond_kl, diffuse_exps,
-            pool, head, dd_pool, dd_cache_size, nf, reserved_shm_size);
+    LAUNCH_KERNEL( rys_ejk_ip1_sum_kernel, blocks, threads, buflen, stream,
+        envs, jk, bounds, j_factor, k_factor, dm1, dm2,
+        q_cond_ij, q_cond_kl, dm_penalty, s_cond_ij, s_cond_kl, diffuse_exps,
+        pool, head, dd_pool, dd_cache_size, nf, reserved_shm_size);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "CUDA Error in RYS_per_atom_jk_ip1_sum, li,lj,lk,ll = %d,%d,%d,%d, error message = %s\n",

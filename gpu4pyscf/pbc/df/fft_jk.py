@@ -24,12 +24,14 @@ __all__ = [
 import numpy as np
 import cupy as cp
 from pyscf import lib
+from pyscf.pbc.lib.kpts import KPoints
 from pyscf.pbc.lib.kpts_helper import is_zero, member
-from pyscf.pbc.df.df_jk import _format_kpts_band
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import contract
 from gpu4pyscf.pbc import tools
-from gpu4pyscf.pbc.tools.k2gamma import kpts_to_kmesh
+from gpu4pyscf.pbc.lib.kpts import KPointSampling
+from gpu4pyscf.pbc.lib.kpts_helper import (
+    kpts_to_bvkmesh, _normalize_kpts, _format_kpts_array)
 
 def get_j_kpts(mydf, dm_kpts, hermi=1, kpts=np.zeros((1,3)), kpts_band=None):
     '''Get the Coulomb (J) AO matrix at sampled k-points.
@@ -39,7 +41,7 @@ def get_j_kpts(mydf, dm_kpts, hermi=1, kpts=np.zeros((1,3)), kpts_band=None):
             Density matrix at each k-point.  If a list of k-point DMs, eg,
             UHF alpha and beta DM, the alpha and beta DMs are contracted
             separately.
-        kpts : (nkpts, 3) ndarray
+        kpts : (nkpts, 3) ndarray or KPointSampling
 
     Kwargs:
         kpts_band : (3,) ndarray or (*,3) ndarray
@@ -100,7 +102,7 @@ def get_k_kpts(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None,
     Args:
         dm_kpts : (nkpts, nao, nao) ndarray
             Density matrix at each k-point
-        kpts : (nkpts, 3) ndarray
+        kpts : (nkpts, 3) ndarray or KPointSampling
 
     Kwargs:
         hermi : int
@@ -131,10 +133,13 @@ def get_k_kpts(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None,
         mo_coeff = None
 
     ni = mydf._numint
-    if kpts is None:
-        kpts = np.zeros((1, 3))
-    else:
-        kpts = np.asarray(kpts).reshape(-1, 3)
+    if isinstance(kpts, (list, tuple)):
+        kpts = np.asarray(kpts)
+    input_kpts = kpts
+    kpts, _ = _normalize_kpts(mydf.cell, kpts)
+    is_gamma_point = kpts.is_gamma_only()
+    kpts = kpts.kpts
+    sampling = input_kpts if isinstance(input_kpts, KPointSampling) else kpts
 
     dm_kpts = cp.asarray(dm_kpts, order='C')
     dms = _format_dms(dm_kpts, kpts)
@@ -145,7 +150,7 @@ def get_k_kpts(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None,
     kpts_band, input_band = _format_kpts_band(kpts_band, kpts), kpts_band
     nband = len(kpts_band)
 
-    if is_zero(kpts_band) and is_zero(kpts):
+    if is_zero(kpts_band) and is_gamma_point:
         vk_kpts = cp.zeros((nset,nband,nao,nao), dtype=dms.dtype)
     else:
         vk_kpts = cp.zeros((nset,nband,nao,nao), dtype=np.complex128)
@@ -179,7 +184,7 @@ def get_k_kpts(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None,
         for k1, ao1 in enumerate(ao1_kpts):
             ao1T = ao1.T
             kpt1 = kpts_band[k1]
-            coulG = tools.get_coulG(cell, kpt2-kpt1, exxdiv, mesh=mesh, kpts=kpts)
+            coulG = tools.get_coulG(cell, kpt2-kpt1, exxdiv, mesh=mesh, kpts=sampling)
             if is_zero(kpt1-kpt2):
                 expmikr = cp.array(1.)
             else:
@@ -202,7 +207,7 @@ def get_k_kpts(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None,
             for i in range(nset):
                 vk_kpts[i,k1] += weight * vR_dm[i].dot(ao1)
 
-    return _format_jks(vk_kpts, dm_kpts, input_band, kpts)
+    return _format_jks(vk_kpts, dm_kpts, input_band, input_kpts)
 
 def get_jk(mydf, dm, hermi=1, kpt=np.zeros(3), kpts_band=None,
            with_j=True, with_k=True, exxdiv=None):
@@ -265,7 +270,7 @@ def get_j(mydf, dm, hermi=1, kpt=np.zeros(3), kpts_band=None):
     vj = get_j_kpts(mydf, dm_kpts, hermi, kpt.reshape(1,3), kpts_band)
     assert vj.ndim == 4
     if kpts_band is None:
-        vj = vj[:,0,:,:]
+        return vj.reshape(dm.shape)
     if dm.ndim == 2:
         vj = vj[0]
     return vj
@@ -300,7 +305,7 @@ def get_k(mydf, dm, hermi=1, kpt=np.zeros(3), kpts_band=None, exxdiv=None):
     vk = get_k_kpts(mydf, dm_kpts, hermi, kpt.reshape(1,3), kpts_band, exxdiv)
     assert vk.ndim == 4
     if kpts_band is None:
-        vk = vk[:,0,:,:]
+        return vk.reshape(dm.shape)
     if dm.ndim == 2:
         vk = vk[0]
     return vk
@@ -318,8 +323,8 @@ def get_j_e1_kpts(mydf, dm_kpts, kpts=None):
     if kpts is None:
         # FFTDF exposes this function directly, so honor its configured k-points.
         kpts = mydf.kpts
-    kpts = kpts.reshape(-1, 3)
-    is_gamma_point = is_zero(kpts)
+    kpts, _ = _normalize_kpts(mydf.cell, kpts)
+    is_gamma_point = kpts.is_gamma_only()
     ni = mydf._numint
     dm_kpts = cp.asarray(dm_kpts, order='C')
     dms = _format_dms(dm_kpts, kpts)
@@ -373,60 +378,84 @@ def _ewald_exxdiv_for_G0(cell, kpts, dms, vk, kpts_band=None):
     if kpts is None:
         for i,dm in enumerate(dms):
             vk[i] += m * s.dot(dm).dot(s)
-    elif np.shape(kpts) == (3,):
-        if kpts_band is None or is_zero(kpts_band-kpts):
+        return vk
+
+    kpts, is_single_kpt = _normalize_kpts(cell, kpts)
+
+    if is_single_kpt:
+        if kpts_band is None or is_zero(kpts_band-kpts.kpts[0]):
             for i,dm in enumerate(dms):
                 vk[i] += m * s.dot(dm).dot(s)
+        return vk
 
-    elif kpts_band is None or np.array_equal(kpts, kpts_band):
+    if kpts_band is None:
         for k in range(len(kpts)):
             for i,dm in enumerate(dms):
                 vk[i,k] += m * s[k].dot(dm[k]).dot(s[k])
-    else:
-        for k, kpt in enumerate(kpts):
-            for kp in member(kpt, kpts_band.reshape(-1,3)):
-                for i,dm in enumerate(dms):
-                    vk[i,kp] += m * s[k].dot(dm[k]).dot(s[k])
+        return vk
+
+    kpts = kpts.kpts
+    if np.array_equal(kpts, kpts_band):
+        for k in range(len(kpts)):
+            for i,dm in enumerate(dms):
+                vk[i,k] += m * s[k].dot(dm[k]).dot(s[k])
+        return vk
+
+    # The G=0 exchange correction occurs at zero momentum transfer: only band
+    # points matching a sampled k-point receive its m * S * D * S contribution.
+    for k, kpt in enumerate(kpts):
+        for kp in member(kpt, kpts_band.reshape(-1,3)):
+            for i,dm in enumerate(dms):
+                vk[i,kp] += m * s[k].dot(dm[k]).dot(s[k])
     return vk
 
 def _format_dms(dm_kpts, kpts):
-    if kpts is None or kpts.ndim == 1:
-        nkpts = 1
+    if isinstance(kpts, (KPoints, KPointSampling)):
+        nkpts = len(kpts)
     else:
+        kpts, _ = _format_kpts_array(kpts)
         nkpts = len(kpts)
     nao = dm_kpts.shape[-1]
     dms = dm_kpts.reshape(-1,nkpts,nao,nao)
     assert dms.dtype in (np.double, np.complex128)
     return cp.asarray(dms, order='C')
 
+def _format_kpts_band(kpts_band, kpts):
+    '''Return band coordinates as an (N, 3) array.
+
+    When kpts_band is None, use the sampling coordinates. kpts may be a
+    KPointSampling, an array, or None (Gamma). Explicit band points are arrays.
+    '''
+    if kpts_band is None:
+        return _format_kpts_array(kpts)[0]
+    return np.reshape(kpts_band, (-1, 3))
+
 def _format_jks(v_kpts, dm_kpts, kpts_band, kpts):
-    if kpts_band is kpts or kpts_band is None:
+    '''Restore output dimensions using the original sampling and band inputs.
+
+    kpts_band must be None or an (N, 3) array.
+    '''
+    if kpts_band is None or kpts_band is kpts:
         return v_kpts.reshape(dm_kpts.shape)
     else:
+        assert kpts_band.ndim == 2
         nkpts_band = len(kpts_band)
         nao = dm_kpts.shape[-1]
-        if dm_kpts.ndim == v_kpts.ndim:
-            assert v_kpts.shape[-3:] == (nkpts_band, nao, nao)
-            return v_kpts
 
-        is_single_kpt = kpts is not None and kpts.ndim == 1
+        _, is_single_kpt = _format_kpts_array(kpts)
+        # Use leading_shape to handle the spin-indices for UHF/KUHF
         if is_single_kpt:
-            is_rhf = dm_kpts.ndim == 2
+            leading_shape = dm_kpts.shape[:-2]
         else:
             assert dm_kpts.ndim >= 3
-            is_rhf = dm_kpts.ndim == 3
-        if is_rhf:
-            v_kpts = v_kpts.reshape(nkpts_band, nao, nao)
-        else:  # KUHF dms
-            v_kpts = v_kpts.reshape(2, nkpts_band, nao, nao)
-        return v_kpts
+            leading_shape = dm_kpts.shape[:-3]
+        return v_kpts.reshape(leading_shape + (nkpts_band, nao, nao))
+
 
 def _factorize_dm(dm_kpts, kpts=None):
     from gpu4pyscf.df.df_jk import factorize_dm
-    if kpts is None or kpts.ndim == 1:
-        nkpts = 1
-    else:
-        nkpts = len(kpts)
+    kpts, _ = _format_kpts_array(kpts)
+    nkpts = len(kpts)
     orbl, orbr = factorize_dm(dm_kpts)
     if orbl.size == 0:
         nset = dm_kpts.size // (nkpts * dm_kpts.shape[-1]**2)

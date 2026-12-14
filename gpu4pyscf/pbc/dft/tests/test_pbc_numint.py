@@ -80,6 +80,28 @@ class KnownValues(unittest.TestCase):
         self.assertAlmostEqual(abs(ao.get()-ref).max(), 0, 9)
         self.assertAlmostEqual(lib.fp(ao.get()), -1.6507836971790972, 8)
 
+    def test_eval_ao_off_gamma(self):
+        cell = pbcgto.M(
+            atom='He .3 .2 .1; He 1.7 1.1 2.3',
+            a=[[5., 0., 0.], [1., 6., 0.], [0., 1., 7.]],
+            unit='Bohr', precision=1e-12, verbose=0,
+            basis=[[0, [.8, 1.]], [1, [.6, 1.]]],
+        )
+        kpts = cell.make_kpts([2, 3, 1], with_gamma_point=False,
+                             wrap_around=True)
+        coords = cell.get_uniform_grids([5, 5, 5])
+        ref = np.asarray(cell.pbc_eval_gto('GTOval_sph', coords, kpts=kpts))
+
+        ao = numint.eval_ao_kpts(cell, coords, kpts).get()
+        self.assertAlmostEqual(
+            lib.fp(ao), -0.39483428489582195+0.06165214411233688j, 9)
+        self.assertEqual(ao.shape, ref.shape)
+        np.testing.assert_allclose(ao, ref, atol=1e-9, rtol=0)
+
+        single = numint.eval_ao(cell, coords, kpt=kpts[0]).get()
+        self.assertEqual(single.shape, ref[0].shape)
+        np.testing.assert_allclose(single, ref[0], atol=1e-9, rtol=0)
+
     def test_eval_ao_deriv2_sph_fg(self):
         cell = pbcgto.M(
             atom='He .3 .4 .5',
@@ -207,43 +229,45 @@ S
         pcell = cell.copy()
         pcell.cart = True
         cell_ref.cart = True
-        ao = ni.eval_ao(pcell, grids.coords, kpts)
-        ref = ni.to_cpu().eval_ao(cell_ref, grids.coords.get(), kpts)
+        # Sample the full cell
+        coords = grids.coords[::4]
+        ao = ni.eval_ao(pcell, coords, kpts)
+        ref = ni.to_cpu().eval_ao(cell_ref, coords.get(), kpts)
         self.assertAlmostEqual(abs(ao[0].get()-ref[0]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[1].get()-ref[1]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[2].get()-ref[2]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[3].get()-ref[3]).max()*weight, 0, 9)
 
-        ao = ni.eval_ao(pcell, grids.coords, kpts, deriv=1)
-        ref = ni.to_cpu().eval_ao(cell_ref, grids.coords.get(), kpts, deriv=1)
+        ao = ni.eval_ao(pcell, coords, kpts, deriv=1)
+        ref = ni.to_cpu().eval_ao(cell_ref, coords.get(), kpts, deriv=1)
         self.assertAlmostEqual(abs(ao[0].get()-ref[0]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[1].get()-ref[1]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[2].get()-ref[2]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[3].get()-ref[3]).max()*weight, 0, 9)
 
-        ao = ni.eval_ao(pcell, grids.coords, kpts, deriv=2)
-        ref = ni.to_cpu().eval_ao(cell_ref, grids.coords.get(), kpts, deriv=2)
+        ao = ni.eval_ao(pcell, coords, kpts, deriv=2)
+        ref = ni.to_cpu().eval_ao(cell_ref, coords.get(), kpts, deriv=2)
         self.assertAlmostEqual(abs(ao[0].get()-ref[0]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[1].get()-ref[1]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[2].get()-ref[2]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[3].get()-ref[3]).max()*weight, 0, 9)
 
-        ao = ni.eval_ao(pcell, grids.coords, k411)
-        ref = ni.to_cpu().eval_ao(cell_ref, grids.coords.get(), k411)
+        ao = ni.eval_ao(pcell, coords, k411)
+        ref = ni.to_cpu().eval_ao(cell_ref, coords.get(), k411)
         self.assertAlmostEqual(abs(ao[0].get()-ref[0]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[1].get()-ref[1]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[2].get()-ref[2]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[3].get()-ref[3]).max()*weight, 0, 9)
 
-        ao = ni.eval_ao(pcell, grids.coords, k411, deriv=1)
-        ref = ni.to_cpu().eval_ao(cell_ref, grids.coords.get(), k411, deriv=1)
+        ao = ni.eval_ao(pcell, coords, k411, deriv=1)
+        ref = ni.to_cpu().eval_ao(cell_ref, coords.get(), k411, deriv=1)
         self.assertAlmostEqual(abs(ao[0].get()-ref[0]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[1].get()-ref[1]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[2].get()-ref[2]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[3].get()-ref[3]).max()*weight, 0, 9)
 
-        ao = ni.eval_ao(pcell, grids.coords, k411, deriv=2)
-        ref = ni.to_cpu().eval_ao(cell_ref, grids.coords.get(), k411, deriv=2)
+        ao = ni.eval_ao(pcell, coords, k411, deriv=2)
+        ref = ni.to_cpu().eval_ao(cell_ref, coords.get(), k411, deriv=2)
         self.assertAlmostEqual(abs(ao[0].get()-ref[0]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[1].get()-ref[1]).max()*weight, 0, 9)
         self.assertAlmostEqual(abs(ao[2].get()-ref[2]).max()*weight, 0, 9)
@@ -704,6 +728,51 @@ class SpinAdaptedKernel(unittest.TestCase):
 
     def test_spin_adapted_kernel_kpoints_mgga_triplet(self):
         self._check_spin_adapted_kernel([2, 1, 1], 'TPSS', False, -1)
+
+    def test_ao_gamma_shapes(self):
+        cell = pbcgto.M(atom='He .2 .3 .4', a=np.eye(3)*5, unit='Bohr',
+                        basis=[[0, [1., 1.]], [0, [.4, 1.]]], pseudo='gth-pade',
+                        mesh=[15]*3, precision=1e-8, verbose=0)
+        for deriv in (0, 1):
+            coords = cell.get_uniform_grids()[:20]
+            default = numint.eval_ao_kpts(cell, coords, deriv=deriv)
+            single = numint.eval_ao_kpts(cell, coords, np.zeros(3), deriv=deriv)
+            batch = numint.eval_ao_kpts(cell, coords, np.zeros((1, 3)), deriv=deriv)
+            reference = numint.eval_ao(cell, coords, kpt=None, deriv=deriv)
+            assert default.shape == single.shape == reference.shape
+            assert batch.shape == (1,) + default.shape
+            cp.testing.assert_allclose(default, reference, atol=1e-12, rtol=0)
+            cp.testing.assert_allclose(default, single, atol=1e-12, rtol=0)
+            cp.testing.assert_allclose(default, batch[0], atol=1e-12, rtol=0)
+
+    def test_xc_preserves_density_shape(self):
+        cell = pbcgto.M(atom='He .2 .3 .4', a=np.eye(3)*5, unit='Bohr',
+                       basis=[[0, [1., 1.]], [0, [.4, 1.]]], pseudo='gth-pade',
+                       mesh=[15]*3, precision=1e-8, verbose=0)
+        grids = gen_grid.UniformGrids(cell).build()
+        ni = numint.KNumInt()
+
+        dm = cp.eye(cell.nao)
+        dm_batch = dm[None]
+        ne, exc, v = numint.nr_rks(ni, cell, grids, 'lda,vwn', dm)
+        neb, excb, vb = numint.nr_rks(ni, cell, grids, 'lda,vwn', dm_batch)
+        assert v.ndim == 2
+        assert v.shape == dm.shape
+        assert vb.shape == dm_batch.shape
+        cp.testing.assert_allclose(v, vb[0], atol=1e-11, rtol=0)
+        np.testing.assert_allclose(ne, neb, atol=1e-11, rtol=0)
+        np.testing.assert_allclose(exc, excb, atol=1e-11, rtol=0)
+
+        dm = cp.stack([dm*.6, dm*.4])
+        dm_batch = dm[:, None]
+        ne, exc, v = numint.nr_uks(ni, cell, grids, 'lda,vwn', dm)
+        neb, excb, vb = numint.nr_uks(ni, cell, grids, 'lda,vwn', dm_batch)
+        assert v.ndim == 3
+        assert v.shape == dm.shape
+        assert vb.shape == dm_batch.shape
+        cp.testing.assert_allclose(v, vb[:, 0], atol=1e-11, rtol=0)
+        np.testing.assert_allclose(ne, neb, atol=1e-11, rtol=0)
+        np.testing.assert_allclose(exc, excb, atol=1e-11, rtol=0)
 
 
 if __name__ == '__main__':

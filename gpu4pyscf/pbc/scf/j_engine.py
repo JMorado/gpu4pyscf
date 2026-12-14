@@ -35,11 +35,11 @@ from gpu4pyscf.scf.jk import (
     _TimingCollector)
 from gpu4pyscf.scf.j_engine import (
     libvhf_md, _make_tile_max_hierarchy, THREADS, SHM_SIZE, LMAX)
-from gpu4pyscf.pbc.df.fft import _check_kpts
 from gpu4pyscf.pbc.tools.pbc import get_coulG
 from gpu4pyscf.pbc.scf.rsjk import (
     NBAS_MAX, OMEGA, libpbc, ExtendedMole, PBCJKMatrixOpt)
 from gpu4pyscf.pbc.df import aft
+from gpu4pyscf.pbc.lib.kpts_helper import _normalize_kpts
 
 __all__ = [
     'get_j',
@@ -128,13 +128,11 @@ class PBCJMatrixOpt:
     estimate_cutoff_with_penalty = PBCJKMatrixOpt.estimate_cutoff_with_penalty
 
     def _get_j_sr(self, dm, hermi, kpts=None, kpts_band=None, verbose=None):
-        '''
-        Build K for the sorted_mol over the sampled k-points.
-        Return a (*, nkpts, nao, nao) array.
+        '''Build short-range J matrices with the same shape as dm.
 
-        If the "kpts" is supplied as None or [[0,0,0]] (the gamma point), the K
-        matrix is still evaluated as the k-point sampling case. The "nkpts"
-        dimension is set to 1
+        None selects a single Gamma point, as does a 1D zero k-point.
+        Single-point Gamma sampling requires a real density matrix.
+        Explicit 2D k-points retain the batched sampling convention.
         '''
         log = logger.new_logger(self, verbose)
         prim_cell = cell = self.cell
@@ -150,8 +148,8 @@ class PBCJMatrixOpt:
             dms = transpose_sum(dms)
             dms *= .5
 
-        kpts, is_single_kpt = _check_kpts(kpts)
-        is_gamma_point = is_zero(kpts)
+        kpts, is_single_kpt = _normalize_kpts(cell, kpts)
+        is_gamma_point = kpts.is_gamma_only()
         if is_gamma_point:
             if is_single_kpt:
                 assert dms.dtype == np.float64
@@ -166,7 +164,7 @@ class PBCJMatrixOpt:
             dm_cond = dm_cond[ish_cell0[:,None], ish_cell0]
             n_dm = len(dms)
         else:
-            scaled_kpts = kpts.dot(cell.lattice_vectors().T)
+            scaled_kpts = kpts.kpts.dot(cell.lattice_vectors().T)
             Ts = cp.asarray(supmol.double_latsum_Ts, dtype=np.float64)
             expLk = cp.exp(1j * Ts.dot(asarray(scaled_kpts).T))
             nkpts = expLk.shape[1]
@@ -277,7 +275,8 @@ class PBCJMatrixOpt:
                     ctypes.c_float(log_cutoff),
                     supmol._atm.ctypes, ctypes.c_int(supmol.natm),
                     supmol._bas.ctypes, ctypes.c_int(supmol.nbas),
-                    supmol._env.ctypes)
+                    supmol._env.ctypes,
+                    ctypes.c_void_p(stream.ptr))
                 llll = f'({l_symb[i]}{l_symb[j]}|{l_symb[k]}{l_symb[l]})'
                 if err != 0:
                     raise RuntimeError(f'PBC_build_j kernel for {llll} failed')
@@ -346,7 +345,7 @@ class PBCJMatrixOpt:
         '''Compute J matrix
         '''
         if self.supmol is None:
-            self.build()
+            self.build(kpts)
         vj = self._get_j_sr(dm, hermi, kpts, kpts_band)
         vj += self._get_j_lr(dm, hermi, kpts, kpts_band)
         return vj
@@ -464,6 +463,7 @@ def _cache_q_cond_and_non0pairs(vhfopt):
     s_kern.restype = ctypes.c_int
     rys_envs = vhfopt.rys_envs
     pair_cache = {}
+    stream = cp.cuda.get_current_stream()
     for i in range(n_groups):
         for j in range(i+1):
             nish_cell0 = cell.l_ctr_counts[i]
@@ -489,7 +489,8 @@ def _cache_q_cond_and_non0pairs(vhfopt):
                          ctypes.c_int(pair_ij.size),
                          ctypes.c_double(omega),
                          ctypes.c_int(tril_symmetry),
-                         lib.c_null_ptr())
+                         lib.c_null_ptr(),
+                         ctypes.c_void_p(stream.ptr))
             if err != 0:
                 raise RuntimeError('PBCfill_s_estimator kernel failed')
             idx = cp.where(s_estimator > s_log_cutoff)[0]
@@ -503,7 +504,8 @@ def _cache_q_cond_and_non0pairs(vhfopt):
                              ctypes.cast(pair_ij.data.ptr, ctypes.c_void_p),
                              ctypes.cast(gout_stride.data.ptr, ctypes.c_void_p),
                              ctypes.c_int(pair_ij.size),
-                             ctypes.c_double(omega))
+                             ctypes.c_double(omega),
+                             ctypes.c_void_p(stream.ptr))
                 if err != 0:
                     raise RuntimeError('PBCfill_qcond kernel failed')
                 idx = cp.where(q_cond_ij > q_log_cutoff)[0]
@@ -530,7 +532,8 @@ def _cache_q_cond_and_non0pairs(vhfopt):
                          ctypes.c_int(pair_kl.size),
                          ctypes.c_double(omega),
                          ctypes.c_int(tril_symmetry),
-                         lib.c_null_ptr())
+                         lib.c_null_ptr(),
+                         ctypes.c_void_p(stream.ptr))
             if err != 0:
                 raise RuntimeError('PBCfill_s_estimator kernel failed')
             idx = cp.where(s_estimator > s_log_cutoff)[0]
@@ -543,7 +546,8 @@ def _cache_q_cond_and_non0pairs(vhfopt):
                              ctypes.cast(pair_kl.data.ptr, ctypes.c_void_p),
                              ctypes.cast(gout_stride.data.ptr, ctypes.c_void_p),
                              ctypes.c_int(pair_kl.size),
-                             ctypes.c_double(omega))
+                             ctypes.c_double(omega),
+                             ctypes.c_void_p(stream.ptr))
                 if err != 0:
                     raise RuntimeError('PBCfill_qcond kernel failed')
                 idx = cp.where(q_cond_kl > q_log_cutoff)[0]

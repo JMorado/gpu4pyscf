@@ -21,21 +21,28 @@ from pyscf import lib
 from pyscf.pbc import gto
 from pyscf.pbc.gto import pseudo
 from pyscf.pbc.dft import multigrid as multigrid_cpu
+from pyscf.pbc.dft.numint import KNumInt as KNumInt_cpu
+from pyscf.pbc.dft.gen_grid import UniformGrids as UniformGrids_cpu
 if hasattr(multigrid_cpu, 'MultiGridNumInt'):
     MultiGridNumInt_cpu = multigrid_cpu.MultiGridNumInt
 else:
     MultiGridNumInt_cpu = multigrid_cpu.MultiGridFFTDF
 from gpu4pyscf.pbc.dft import multigrid_v3 as multigrid
-from gpu4pyscf.pbc.tools import ifft, fft
+from gpu4pyscf.pbc import dft
+from gpu4pyscf.pbc.df import aft, fft as fft_df
+from gpu4pyscf.pbc.df.df import GDF
+from gpu4pyscf.pbc.tools import ifft, fft, get_coulG
 from gpu4pyscf.pbc.dft import numint, UniformGrids
+from gpu4pyscf.pbc.dft import RKS as RKS_gpu
 from gpu4pyscf.pbc.dft import KRKS as KRKS_gpu
 from gpu4pyscf.pbc.dft import KUKS as KUKS_gpu
 from gpu4pyscf.pbc.lib.kpts_helper import fft_matrix
+from gpu4pyscf.gto.mole import Cell
 
 import pytest
 
 def setUpModule():
-    global cell_orth, cell_nonorth, cell_he
+    global cell_orth, cell_nonorth, cell_he, cell_2d
     global kpts, dm, dm1
     np.random.seed(2)
     cell_orth = gto.M(
@@ -76,11 +83,17 @@ def setUpModule():
                       unit='B',
                       precision = 1e-10,
                       a=np.eye(3)*5)
+    
+    cell_2d = gto.M(
+        a=np.diag([7., 8., 60.]), unit='Bohr', dimension=2,
+        atom='H 1.1 1.2 0.; H 1.5 1.3 1.7',
+        basis='gth-szv', pseudo='gth-pade', mesh=[31, 33, 249],
+        precision=1e-10, verbose=0)
 
 def tearDownModule():
-    global cell_orth, cell_nonorth, cell_he
+    global cell_orth, cell_nonorth, cell_he, cell_2d
     cell_orth.stdout.close()
-    del cell_orth, cell_nonorth, cell_he
+    del cell_orth, cell_nonorth, cell_he, cell_2d
 
 def _get_vpplocG_derivatives(cell, mesh, rhoG):
     assert cell.dimension == 3
@@ -195,6 +208,88 @@ def eval_nucG_SI_gradient(cell, mesh, rho_g):
     return de, sigma
 
 class KnownValues(unittest.TestCase):
+    def test_coulomb_kernel_2d(self):
+        cell = cell_2d
+        mesh = (5, 5, 9)
+        rng = np.random.default_rng(81)
+        rhoG = cp.asarray(rng.normal(size=mesh) + 1j*rng.normal(size=mesh))
+        Gv_bases = multigrid._get_Gv_bases(mesh, cell.reciprocal_vectors())
+        coulG = get_coulG(cell, mesh=mesh).reshape(mesh)
+        length = cell.lattice_vectors()[2, 2]
+        self.assertAlmostEqual(float(coulG[0, 0, 0]), -np.pi*length**2/2,
+                               delta=1e-10) # correct kernel for G=0, -pi*L**2/2
+        reference = rhoG*coulG
+        reference_energy = cp.vdot(rhoG, reference).real
+        energy, potential = multigrid._get_coulomb_in_place(
+            cell, rhoG.copy(), Gv_bases)
+        cp.testing.assert_allclose(potential, reference, atol=1e-11, rtol=0)
+        self.assertAlmostEqual(float(energy), float(reference_energy), delta=1e-10)
+
+    def test_operators_2d_against_fft(self):
+        cell = cell_2d
+        mf = RKS_gpu(cell, xc='lda,vwn')
+        mg_mf = mf.multigrid_numint(mesh=cell.mesh)
+        ni = mg_mf._numint
+        ni.allow_mesh_reduction = False
+        dm = cp.eye(cell.nao) * .4
+
+        reference = fft_df.FFTDF(cell)
+        reference_nuc = reference.get_nuc(kpts=np.zeros(3))
+        cp.testing.assert_allclose(ni.get_nuc(), reference_nuc,
+                                   atol=2e-9, rtol=0)
+        cp.testing.assert_allclose(mg_mf.get_hcore(), mf.get_hcore(),
+                                   atol=2e-9, rtol=0)
+        reference_j = reference.get_jk(dm, with_k=False)[0]
+        cp.testing.assert_allclose(ni.get_j(dm), reference_j, atol=2e-9, rtol=0)
+
+    def test_scf_2d_against_fft(self):
+        for name, xc in (('RKS', 'lda,vwn'), ('KRKS', 'pbe'),
+                         ('KUKS', 'r2scan')):
+            with self.subTest(name=name, xc=xc):
+                cell = cell_2d.copy()
+                if name == 'KRKS':
+                    cell.mesh = [61, 65, 489]
+                if name == 'KUKS':
+                    cell.mesh = [71, 75, 569]
+                    cell.charge = cell.spin = 1
+                    cell.build()
+                kwargs = {'xc': xc}
+                if name.startswith('K'):
+                    kwargs['kpts'] = cell.make_kpts([2, 1, 1])
+                reference = getattr(dft, name)(cell, **kwargs)
+                mf = reference.multigrid_numint()
+                dm0 = reference.get_init_guess()
+                for ks in (reference, mf):
+                    ks.chkfile = None
+                    ks.conv_tol = 1e-11
+                    ks.conv_tol_grad = 1e-7
+                reference.kernel(dm0=dm0.copy())
+                mf.kernel(dm0=dm0.copy())
+                self.assertTrue(reference.converged)
+                self.assertTrue(mf.converged)
+                self.assertAlmostEqual(mf.e_tot, reference.e_tot, delta=2e-8)
+                cp.testing.assert_allclose(mf.make_rdm1(),
+                                           reference.make_rdm1(), atol=2e-7, rtol=0)
+
+    def test_response_2d_against_fft(self):
+        cell = cell_2d.copy()
+        cell.mesh = [61, 65, 489]
+        grids = UniformGrids(cell)
+        dm = cp.eye(cell.nao) * .4
+        dm1 = cp.asarray([[.2, .1], [.1, .3]])
+        ni = multigrid.MultiGridNumInt(cell)
+        reference = numint.NumInt()
+        j = fft_df.FFTDF(cell).get_jk(dm1, with_k=False)[0]
+        dm1 = dm1[None, None]
+        vref = reference.nr_rks_fxc(cell, grids, 'pbe', dm, dm1, hermi=1)
+        v = ni.nr_rks_fxc(cell, grids, 'pbe', dm, dm1, hermi=1, with_j=True)
+        cp.testing.assert_allclose(v, vref+j, atol=2e-8, rtol=0)
+        dm = cp.stack([dm, dm*.7])
+        dm1 = cp.stack([dm1, dm1*.6])
+        vref = reference.nr_uks_fxc(cell, grids, 'pbe', dm, dm1, hermi=1)
+        v = ni.nr_uks_fxc(cell, grids, 'pbe', dm, dm1, hermi=1, with_j=True)
+        cp.testing.assert_allclose(v, vref+j*1.6, atol=2e-8, rtol=0)
+
     def test_aft_disabled_for_nonorthogonal_bvk_cell(self):
         kmesh = np.array([2, 2, 2])
         control = multigrid.MultiGridNumInt(cell_orth)
@@ -222,10 +317,8 @@ class KnownValues(unittest.TestCase):
 
     def test_get_pp(self):
         ref = MultiGridNumInt_cpu(cell_orth).get_pp()
-        if ref.ndim == 2: # In pyscf==2.8.0
-            ref = ref[None,:,:]
         out = multigrid.MultiGridNumInt(cell_orth).get_pp().get()
-        self.assertEqual(out.shape, ref.shape)
+        assert out.ndim == 2
         self.assertAlmostEqual(abs(ref-out).max(), 0, 8)
 
     def test_get_pp_diffuse_f_tight_s(self):
@@ -240,23 +333,19 @@ class KnownValues(unittest.TestCase):
                     'Zn': [[0], 0.50704497116043, 0, [], 0]},
             unit='Bohr', precision=1e-6, verbose=0)
         ref = pseudo.get_pp(cell)
-        out = multigrid.MultiGridNumInt(cell).get_pp().get()[0]
+        out = multigrid.MultiGridNumInt(cell).get_pp().get()
         assert abs(out-ref).max() < 1e-6
 
     def test_get_nuc(self):
         ref = MultiGridNumInt_cpu(cell_orth).get_nuc()
         out = multigrid.MultiGridNumInt(cell_orth).get_nuc().get()
-        if ref.ndim == 2: # In pyscf==2.8.0
-            ref = ref[None,:,:]
-        self.assertEqual(out.shape, ref.shape)
+        assert out.ndim == 2
         self.assertAlmostEqual(abs(ref-out).max(), 0, 8)
 
     def test_get_nuc_nonorth(self):
         ref = MultiGridNumInt_cpu(cell_nonorth).get_nuc()
         out = multigrid.MultiGridNumInt(cell_nonorth).get_nuc().get()
-        if ref.ndim == 2: # In pyscf==2.8.0
-            ref = ref[None,:,:]
-        self.assertEqual(out.shape, ref.shape)
+        assert out.ndim == 2
         self.assertAlmostEqual(abs(ref-out).max(), 0, 7)
 
     def test_get_nuc_kpts(self):
@@ -279,6 +368,26 @@ class KnownValues(unittest.TestCase):
         ref = multigrid_cpu.multigrid.get_rho(MultiGridNumInt_cpu(cell_orth), dm)
         out = multigrid.MultiGridNumInt(cell_orth).get_rho(dm).get()
         self.assertAlmostEqual(abs(ref-out).max(), 0, 8)
+
+    def test_get_rho_off_gamma(self):
+        cell = gto.M(
+            atom='He .2 .3 .4', a=np.eye(3)*5, unit='Bohr',
+            basis=[[0, [1.3, 1.]], [1, [.6, 1.]]],
+            mesh=[25]*3, precision=1e-10, verbose=0)
+        kpts = cell.make_kpts([2, 3, 1], with_gamma_point=False)
+        dm = np.asarray(cell.pbc_intor('int1e_ovlp', kpts=kpts))
+        # Average over six sampled k-points, despite having twelve BvK images.
+        ref = KNumInt_cpu().get_rho(
+            cell, dm, UniformGrids_cpu(cell), kpts=kpts)
+        ni = multigrid.MultiGridNumInt(cell)
+        ni.allow_mesh_reduction = False
+        rho = ni.get_rho(cp.asarray(dm), kpts=kpts)
+        assert len(ni.bvkmesh_Ls) == 2*len(kpts)
+        np.testing.assert_allclose(rho.get(), ref, atol=1e-9, rtol=0)
+
+        ni.enable_aft = False
+        rho = ni.get_rho(cp.asarray(dm), kpts=kpts)
+        np.testing.assert_allclose(rho.get(), ref, atol=1e-9, rtol=0)
 
     def test_get_rho_skewed_lattice(self):
         cell = gto.M(
@@ -319,7 +428,7 @@ class KnownValues(unittest.TestCase):
         ni.enable_aft = False
         ni.allow_mesh_reduction = False
         dm_sc = multigrid._wannier_transform_dm(
-            ni, cp.asarray(dm), None, xctype='MGGA')[0]
+            ni, cp.asarray(dm), np.zeros((1, 3)), xctype='MGGA')[0]
         rhoG, tauG = multigrid._eval_density(ni, dm_sc, with_tau=True)
         weight = cell.vol / np.prod(cell.mesh)
         rho = ifft(rhoG, cell.mesh).real.ravel() / weight
@@ -407,7 +516,7 @@ class KnownValues(unittest.TestCase):
 
         vxcG = fft(cp.asarray(weights).reshape(cell.mesh), cell.mesh)
         out = multigrid._eval_xc_mat(ni, vxcG)
-        out = multigrid._inverse_wannier_transform_fock(ni, out, None)[0]
+        out = multigrid._inverse_wannier_transform_fock(ni, out, np.zeros((1, 3)))[0]
         np.testing.assert_allclose(out.get(), ref, atol=1e-9, rtol=0)
 
     def test_eval_mgga_mat_skewed_lattice(self):
@@ -434,7 +543,7 @@ class KnownValues(unittest.TestCase):
 
         vxcG = [fft(cp.asarray(w).reshape(cell.mesh), cell.mesh) for w in weights]
         out = multigrid._eval_xc_mat(ni, vxcG)
-        out = multigrid._inverse_wannier_transform_fock(ni, out, None)[0]
+        out = multigrid._inverse_wannier_transform_fock(ni, out, np.zeros((1, 3)))[0]
         np.testing.assert_allclose(out.get(), ref, atol=1e-9, rtol=0)
 
     def test_get_vxc_lda_kpts(self):
@@ -999,7 +1108,7 @@ class KnownValues(unittest.TestCase):
         self.assertAlmostEqual(abs(v-ref).max().get(), 0, 10)
 
     def test_nr_uks_fxc(self):
-        cell = cell_he
+        cell = cell_he.view(Cell)
         np.random.seed(9)
         nao = cell.nao
         dm_he = np.random.rand(2, nao, nao)
@@ -1416,6 +1525,30 @@ class AdditionalModes(unittest.TestCase):
             reference[selection] += expected
         np.testing.assert_array_equal(target.get(), reference)
         np.testing.assert_array_equal(source.get(), spectrum)
+
+    def test_pp_gamma_shapes(self):
+        cell = gto.M(atom='He .2 .3 .4', a=np.eye(3)*5, unit='Bohr',
+                     basis=[[0, [1., 1.]], [0, [.4, 1.]]], pseudo='gth-pade',
+                     mesh=[31]*3, precision=1e-8, verbose=0)
+        ref = aft.AFTDF(cell).get_pp()
+        for factory in (fft_df.FFTDF, GDF, multigrid.MultiGridNumInt):
+            obj = factory(cell)
+            default = obj.get_pp()
+            assert default.shape == (cell.nao, cell.nao)
+            assert default.dtype == np.float64
+            assert abs(default - ref).max() < 1e-8
+
+    def test_pp_gamma_batch_shapes(self):
+        cell = gto.M(atom='He .2 .3 .4', a=np.eye(3)*5, unit='Bohr',
+                     basis=[[0, [1., 1.]], [0, [.4, 1.]]], pseudo='gth-pade',
+                     mesh=[31]*3, precision=1e-8, verbose=0)
+        kpts = np.zeros((1, 3))
+        ref = aft.AFTDF(cell).get_pp(kpts)
+        for factory in (fft_df.FFTDF, GDF, multigrid.MultiGridNumInt):
+            result = factory(cell).get_pp(kpts)
+            assert result.shape == (1, cell.nao, cell.nao)
+            assert result.dtype in (np.float64, np.complex128)
+            assert abs(result - ref).max() < 1e-8
 
 
 if __name__ == '__main__':

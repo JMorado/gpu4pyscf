@@ -23,37 +23,55 @@
 #include "utils.cuh"
 
 #define TILE            4
-#define WARP_SIZE       32
 #define THREADS         64
 
 template <int LI, int LJ, int SLICE_SIZE_I, int SLICE_SIZE_J>
 __global__ static
 void eval_mgga_grad_kernel(double *grad, double *strain, double *dm,
-                           double *vrho_weights, double *vtau_weights, PBCIntEnvVars envs,
+                           double *vrho_weights, double *vtau_weights,
                            int64_t *bas_ij_idx, float2 *grid_frac_ranges,
                            double da_squared, double db_squared, double dc_squared,
                            int mesh_a, int mesh_b, int mesh_c, int npairs,
-                           double factor, double negligible)
+                           double factor, double negligible,
+                           PBCIntEnvVars envs)
 {
+    setup_context();
     constexpr int tile = 16;
-    int tx = threadIdx.x;
-    int ty = threadIdx.y;
+    int tx = threadIdx_x;
+    int ty = threadIdx_y;
     int thread_id = ty * tile + tx;
-    int pair_id = blockIdx.x;
+    int pair_id = blockIdx_x;
 
     constexpr int nfi = (LI + 1) * (LI + 2) / 2;
     constexpr int nfj = (LJ + 1) * (LJ + 2) / 2;
 
-    __shared__ int a_start, a_stop;
-    __shared__ int b_start, b_stop;
-    __shared__ int c_start, c_stop;
-    __shared__ double cc, exp_da_squared;
-    __shared__ float e_cutoff;
-    __shared__ double xi, yi, zi;
-    __shared__ double xj, yj, zj;
-    __shared__ double xij, yij, zij, ai, aj, aij, theta_rr;
-    __shared__ double xjxi, yjyi, zjzi;
-    __shared__ double dm_cache[nfi*nfj];
+    DECLARE_SHARED(int, a_start);
+    DECLARE_SHARED(int, a_stop);
+    DECLARE_SHARED(int, a_center);
+    DECLARE_SHARED(int, b_start);
+    DECLARE_SHARED(int, b_stop);
+    DECLARE_SHARED(int, c_start);
+    DECLARE_SHARED(int, c_stop);
+    DECLARE_SHARED(double, cc);
+    DECLARE_SHARED(double, exp_da_squared);
+    DECLARE_SHARED(float, e_cutoff);
+    DECLARE_SHARED(double, xi);
+    DECLARE_SHARED(double, yi);
+    DECLARE_SHARED(double, zi);
+    DECLARE_SHARED(double, xj);
+    DECLARE_SHARED(double, yj);
+    DECLARE_SHARED(double, zj);
+    DECLARE_SHARED(double, xij);
+    DECLARE_SHARED(double, yij);
+    DECLARE_SHARED(double, zij);
+    DECLARE_SHARED(double, ai);
+    DECLARE_SHARED(double, aj);
+    DECLARE_SHARED(double, aij);
+    DECLARE_SHARED(double, theta_rr);
+    DECLARE_SHARED(double, xjxi);
+    DECLARE_SHARED(double, yjyi);
+    DECLARE_SHARED(double, zjzi);
+    DECLARE_SHARED(double, dm_cache, [nfi*nfj]);
 
     int *bas = envs.bas;
     double *env = envs.env;
@@ -190,14 +208,14 @@ void eval_mgga_grad_kernel(double *grad, double *strain, double *dm,
             int a_active_stop = min(a_stop, upper);
             if (a_active_start > a_active_stop) continue;
 
-            int mesh_bc = mesh_b * mesh_c;
-            int mesh_abc = mesh_a * mesh_bc;
+            int64_t mesh_bc = (int64_t)mesh_b * mesh_c;
+            int64_t mesh_abc = mesh_a * mesh_bc;
             // mod(negative_number, N) leads to a negative value. Adding a large
             // multiplier to a_index, b_index, c_index to avoid the negative modulo.
             // Images spreads in supmol are typically < 10. A shift of 100* images
             // should be enough.
-            int64_t abc_idx = (a_start + 100 * mesh_a) % mesh_a * (int64_t)mesh_bc +
-                (b_index + 100 * mesh_b) % mesh_b * mesh_c +
+            int64_t abc_idx = (a_start + 100 * mesh_a) % mesh_a * mesh_bc +
+                (b_index + 100 * mesh_b) % mesh_b * (int64_t)mesh_c +
                 (c_index + 100 * mesh_c) % mesh_c;
             // Initialize at the active start to avoid underflow, but traverse
             // from a_start to keep neighboring threads' grid accesses aligned.
@@ -350,16 +368,16 @@ void eval_mgga_grad_kernel(double *grad, double *strain, double *dm,
         sigma[n*3+2] += grad_i[n] * zi + grad_j[n] * zj;
     }
 
-    for (int offset = 16; offset > 0; offset >>= 1) {
+    for (int offset = MGRID_SUBGROUP_SIZE/2; offset > 0; offset >>= 1) {
         for (int n = 0; n < 3; ++n) {
-            grad_i[n] += __shfl_down_sync(0xffffffff, grad_i[n], offset);
-            grad_j[n] += __shfl_down_sync(0xffffffff, grad_j[n], offset);
+            grad_i[n] += __shfl_down_sync(MGRID_FULL_MASK, grad_i[n], offset, MGRID_SUBGROUP_SIZE);
+            grad_j[n] += __shfl_down_sync(MGRID_FULL_MASK, grad_j[n], offset, MGRID_SUBGROUP_SIZE);
         }
         for (int n = 0; n < 9; ++n) {
-            sigma[n] += __shfl_down_sync(0xffffffff, sigma[n], offset);
+            sigma[n] += __shfl_down_sync(MGRID_FULL_MASK, sigma[n], offset, MGRID_SUBGROUP_SIZE);
         }
     }
-    int lane = thread_id % WARP_SIZE;
+    int lane = thread_id % MGRID_SUBGROUP_SIZE;
     int ish_cell0 = ish;
     int bvk_cell_id = jsh / nbas;
     int jsh_cell0 = jsh - nbas * bvk_cell_id;
@@ -378,18 +396,19 @@ void eval_mgga_grad_kernel(double *grad, double *strain, double *dm,
 
 extern "C" {
 #define eval_mgga_grad_kernel_case(li, lj, slice_i, slice_j) \
-    case (li * LMAX1 + lj): \
-        eval_mgga_grad_kernel<li,lj,slice_i,slice_j><<<npairs, threads>>>( \
-            grad, strain, dm, vxc, tau, *envs, bas_ij_idx, grid_frac_ranges, \
+    case (li * LMAX1 + lj): { \
+        LAUNCH_KERNEL((eval_mgga_grad_kernel<li,lj,slice_i,slice_j>), grids, threads, 0, stream, \
+            grad, strain, dm, vxc, tau, bas_ij_idx, grid_frac_ranges, \
             da_squared, db_squared, dc_squared, mesh_a, mesh_b, mesh_c, npairs, \
-            factor, negligible); \
+            factor, negligible, *envs); \
+    } \
     break
 
 int evaluate_mgga_grad(double *grad, double *strain, double *dm,
                        double *vxc, double *tau, PBCIntEnvVars *envs,
                        double *dxyz_dabc, int li, int lj, int64_t *bas_ij_idx,
                        float2 *grid_frac_ranges, int *mesh, int npairs,
-                       double factor, double negligible)
+                       double factor, double negligible, cudaStream_t stream)
 {
     int mesh_a = mesh[0];
     int mesh_b = mesh[1];
@@ -397,7 +416,8 @@ int evaluate_mgga_grad(double *grad, double *strain, double *dm,
     double da_squared = distance_squared(dxyz_dabc[0], dxyz_dabc[1], dxyz_dabc[2]);
     double db_squared = distance_squared(dxyz_dabc[3], dxyz_dabc[4], dxyz_dabc[5]);
     double dc_squared = distance_squared(dxyz_dabc[6], dxyz_dabc[7], dxyz_dabc[8]);
-    dim3 threads(16, 16);
+    auto threads = make_block(16, 16);
+    auto grids = make_grid(npairs, 1);
     switch (li * LMAX1 + lj) {
         eval_mgga_grad_kernel_case(0,0, 1, 1);
         eval_mgga_grad_kernel_case(1,0, 3, 1);

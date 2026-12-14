@@ -17,18 +17,10 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include <cuda.h>
-#include <cuda_runtime.h>
+#include "gpu_compat.h"
+#include "warp_size.h"
 
 #define THREADS         256
-// WARP_SIZE: compile-time constant used for shared-memory sizing.
-// `warpSize` (HIP/CUDA device-runtime built-in) is not constexpr,
-// so we keep a literal here. Guarded so the build can override
-// it (e.g. -DWARP_SIZE=64) for future wider-wavefront targets.
-#ifndef WARP_SIZE
-#define WARP_SIZE       32
-#endif
-#define WARPS           8
 #define LMAX            4
 #define LMAX1           (LMAX+1)
 #define MAX_IMGS_PER_TASK  31
@@ -80,7 +72,8 @@ void initialize_ijk_tasks(uint32_t *img_pool, uint32_t *rem_task_idx,
                           uint32_t *bas_ij_idx, int *img_idx, uint32_t *sp_img_offsets,
                           float *diffuse_exps, float *diffuse_coefs, float log_cutoff)
 {
-    int thread_id = threadIdx.x;
+    setup_context();
+    int thread_id = threadIdx_x;
     int ncells = envs.bvk_ncells;
     int bvk_nbas = envs.nbas * ncells;
     int *bas = envs.bas;
@@ -189,7 +182,8 @@ __device__ inline
 void _filter_ijk_tasks(uint32_t *rem_task_idx, int& num_ijk_tasks,
                        ShellTripletTaskInfo *ijk_tasks_info, int *swap)
 {
-    int thread_id = threadIdx.x;
+    setup_context();
+    int thread_id = threadIdx_x;
     int tot_tasks = num_ijk_tasks;
     __syncthreads();
     if (thread_id == 0) {
@@ -222,7 +216,8 @@ void _select_sub_ijk(uint32_t *sub_task_idx, int &num_sub_tasks,
                      uint32_t *rem_task_idx, int num_ijk_tasks,
                      ShellTripletTaskInfo *ijk_tasks_info, int *swap)
 {
-    int thread_id = threadIdx.x;
+    setup_context();
+    int thread_id = threadIdx_x;
     __syncthreads();
     if (thread_id == 0) {
         num_sub_tasks = 0;
@@ -262,8 +257,9 @@ void _filter_jk_images(uint32_t *img_pool, uint32_t *rem_task_idx,
                        int num_ijk_tasks, ShellTripletTaskInfo *ijk_tasks_info,
                        PBCIntEnvVars &envs, int *sp_img_idx)
 {
-    int thread_id = threadIdx.x;
-    __shared__ int task_head;
+    setup_context();
+    int thread_id = threadIdx_x;
+    DECLARE_SHARED(int, task_head);
     if (thread_id == 0) {
         task_head = THREADS;
     }
@@ -352,11 +348,17 @@ void _filter_jk_images(uint32_t *img_pool, uint32_t *rem_task_idx,
     __syncthreads();
 }
 
+// The two functions do not work on SYCL. The final shuffle in block_max runs on
+// only the first nwarps lanes. The SYCL shuffle maps to a whole-subgroup
+// collective and ignores the lane mask and width.
+#ifndef USE_SYCL
 __device__ inline
 int warp_max(int val)
 {
-    for (int offset = warpSize / 2; offset > 0; offset >>= 1) {
-        val = max(val, __shfl_down_sync(0xffffffff, val, offset));
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        // ~0 masks in all lanes of the wavefront (32 or 64). A 32-bit
+        // 0xffffffff would drop lanes 32-63 on wave64; on CUDA ~0 is 0xffffffff.
+        val = max(val, __shfl_down_sync(~0, val, offset, WARP_SIZE));
     }
     return val;
 }
@@ -364,24 +366,27 @@ int warp_max(int val)
 __device__ inline
 void block_max(int val, int& out)
 {
-    int thread_id = threadIdx.x;
+    setup_context();
+    int thread_id = threadIdx_x;
     val = warp_max(val);
-    __shared__ int buf[WARPS];
-    int lane = thread_id % warpSize;
-    int warp_id = thread_id / warpSize;
+    constexpr int nwarps = THREADS / WARP_SIZE;
+    __shared__ int buf[nwarps];
+    int lane = thread_id % WARP_SIZE;
+    int warp_id = thread_id / WARP_SIZE;
     if (lane == 0) {
         buf[warp_id] = val;
     }
     __syncthreads();
-    if (thread_id < WARPS) {
+    if (thread_id < nwarps) {
         val = buf[thread_id];
-    }
-    for (int offset = WARPS / 2; offset > 0; offset >>= 1) {
-        val = max(val, __shfl_down_sync(0xff, val, offset));
-    }
-    if (thread_id == 0) {
-        out = val;
+        constexpr unsigned int mask = (1u << nwarps) - 1;
+        for (int offset = nwarps / 2; offset > 0; offset >>= 1) {
+            val = max(val, __shfl_down_sync(mask, val, offset, nwarps));
+        }
+        if (thread_id == 0) {
+            out = val;
+        }
     }
     __syncthreads();
 }
-
+#endif

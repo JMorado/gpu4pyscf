@@ -25,28 +25,42 @@
 template <int LI, int LJ, int SLICE_SIZE_I, int SLICE_SIZE_J>
 __global__ static
 void eval_mgga_mat_kernel_v2(double *out, double *vrho_weights, double *vtau_weights,
-                         PBCIntEnvVars envs,
                          int64_t *bas_ij_idx, float2 *grid_frac_ranges,
                          double da_squared, double db_squared, double dc_squared,
                          int mesh_a, int mesh_b, int mesh_c, int npairs,
-                         double negligible)
+                         double negligible, PBCIntEnvVars envs)
 {
+    setup_context();
     constexpr int tile = 16;
-    int tx = threadIdx.x;
-    int ty = threadIdx.y;
+    int tx = threadIdx_x;
+    int ty = threadIdx_y;
     int thread_id = ty * tile + tx;
-    int pair_id = blockIdx.x;
+    int pair_id = blockIdx_x;
 
-    __shared__ int a_start, a_stop;
-    __shared__ int b_start, b_stop;
-    __shared__ int c_start, c_stop;
-    __shared__ uint32_t ij_offset;
-    __shared__ double cc, exp_da_squared;
-    __shared__ float e_cutoff;
-    __shared__ double xi, yi, zi;
-    __shared__ double xj, yj, zj;
-    __shared__ double xij, yij, zij, ai, aj, aij, theta_rr;
-    __shared__ double swap[8];
+    DECLARE_SHARED(int, a_start);
+    DECLARE_SHARED(int, a_stop);
+    DECLARE_SHARED(int, b_start);
+    DECLARE_SHARED(int, b_stop);
+    DECLARE_SHARED(int, c_start);
+    DECLARE_SHARED(int, c_stop);
+    DECLARE_SHARED(size_t, ij_offset);
+    DECLARE_SHARED(double, cc);
+    DECLARE_SHARED(double, exp_da_squared);
+    DECLARE_SHARED(float, e_cutoff);
+    DECLARE_SHARED(double, xi);
+    DECLARE_SHARED(double, yi);
+    DECLARE_SHARED(double, zi);
+    DECLARE_SHARED(double, xj);
+    DECLARE_SHARED(double, yj);
+    DECLARE_SHARED(double, zj);
+    DECLARE_SHARED(double, xij);
+    DECLARE_SHARED(double, yij);
+    DECLARE_SHARED(double, zij);
+    DECLARE_SHARED(double, ai);
+    DECLARE_SHARED(double, aj);
+    DECLARE_SHARED(double, aij);
+    DECLARE_SHARED(double, theta_rr);
+    DECLARE_SHARED(double, swap, [256 / MGRID_SUBGROUP_SIZE]);
 
     int *bas = envs.bas;
     double *env = envs.env;
@@ -62,9 +76,10 @@ void eval_mgga_mat_kernel_v2(double *out, double *vrho_weights, double *vtau_wei
         int ish_cell0 = ish;
         int bvk_cell_id = jsh / nbas;
         int jsh_cell0 = jsh - nbas * bvk_cell_id;
-        uint32_t nao = envs.ao_loc[nbas];
-        uint32_t i0 = envs.ao_loc[ish_cell0];
-        uint32_t j0 = envs.ao_loc[jsh_cell0];
+        // Keep the shell-pair offset from wrapping at 2^32 elements.
+        size_t nao = envs.ao_loc[nbas];
+        size_t i0 = envs.ao_loc[ish_cell0];
+        size_t j0 = envs.ao_loc[jsh_cell0];
         ij_offset = bvk_cell_id * nao * nao + i0 * nao + j0;
 
         int ri = bas[ish*BAS_SLOTS+PTR_BAS_COORD];
@@ -169,14 +184,14 @@ void eval_mgga_mat_kernel_v2(double *out, double *vrho_weights, double *vtau_wei
             int a_active_stop = min(a_stop, upper);
             if (a_active_start > a_active_stop) continue;
 
-            int mesh_bc = mesh_b * mesh_c;
-            int mesh_abc = mesh_a * mesh_bc;
+            int64_t mesh_bc = (int64_t)mesh_b * mesh_c;
+            int64_t mesh_abc = mesh_a * mesh_bc;
             // mod(negative_number, N) leads to a negative value. Adding a large
             // multiplier to a_index, b_index, c_index to avoid the negative modulo.
             // Images spreads in supmol are typically < 10. A shift of 100* images
             // should be enough.
-            int64_t abc_idx = (a_start + 100 * mesh_a) % mesh_a * (int64_t)mesh_bc +
-                (b_index + 100 * mesh_b) % mesh_b * mesh_c +
+            int64_t abc_idx = (a_start + 100 * mesh_a) % mesh_a * mesh_bc +
+                (b_index + 100 * mesh_b) % mesh_b * (int64_t)mesh_c +
                 (c_index + 100 * mesh_c) % mesh_c;
             // Initialize at the active start to avoid underflow, but traverse
             // from a_start to keep neighboring threads' grid accesses aligned.
@@ -244,7 +259,7 @@ void eval_mgga_mat_kernel_v2(double *out, double *vrho_weights, double *vtau_wei
             }
         } }
 
-        uint32_t nao = envs.ao_loc[nbas];
+        size_t nao = envs.ao_loc[nbas];
         double *pout = out + ij_offset + dm_i0 * nao + dm_j0;
 #pragma unroll
         for (int i = 0; i < SLICE_SIZE_I; ++i) {
@@ -263,17 +278,18 @@ void eval_mgga_mat_kernel_v2(double *out, double *vrho_weights, double *vtau_wei
 
 extern "C" {
 #define eval_mgga_mat_kernel_v2_case(li, lj, slice_i, slice_j) \
-    case (li * LMAX1 + lj): \
-        eval_mgga_mat_kernel_v2<li,lj,slice_i,slice_j><<<npairs, threads>>>( \
-            out, vxc, tau, *envs, bas_ij_idx, grid_frac_ranges, \
+    case (li * LMAX1 + lj): { \
+        LAUNCH_KERNEL((eval_mgga_mat_kernel_v2<li,lj,slice_i,slice_j>), grids, threads, 0, stream, \
+            out, vxc, tau, bas_ij_idx, grid_frac_ranges, \
             da_squared, db_squared, dc_squared, mesh_a, mesh_b, mesh_c, npairs, \
-            negligible); \
+            negligible, *envs); \
+    } \
     break
 
 int evaluate_mgga_mat_v2(double *out, double *vxc, double *tau, PBCIntEnvVars *envs,
                      double *dxyz_dabc, int li, int lj, int64_t *bas_ij_idx,
                      float2 *grid_frac_ranges, int *mesh, int npairs,
-                     double negligible)
+                     double negligible, cudaStream_t stream)
 {
     int mesh_a = mesh[0];
     int mesh_b = mesh[1];
@@ -281,7 +297,8 @@ int evaluate_mgga_mat_v2(double *out, double *vxc, double *tau, PBCIntEnvVars *e
     double da_squared = distance_squared(dxyz_dabc[0], dxyz_dabc[1], dxyz_dabc[2]);
     double db_squared = distance_squared(dxyz_dabc[3], dxyz_dabc[4], dxyz_dabc[5]);
     double dc_squared = distance_squared(dxyz_dabc[6], dxyz_dabc[7], dxyz_dabc[8]);
-    dim3 threads(16, 16);
+    auto threads = make_block(16, 16);
+    auto grids = make_grid(npairs, 1);
     switch (li * LMAX1 + lj) {
         eval_mgga_mat_kernel_v2_case(0,0, 1, 1);
         eval_mgga_mat_kernel_v2_case(1,0, 3, 1);

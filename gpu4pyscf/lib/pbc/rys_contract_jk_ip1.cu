@@ -37,24 +37,31 @@ void rys_ejk_deriv_kernel(RysIntEnvVars envs, JKEnergy jk, BoundsInfo bounds,
                         int64_t *pool, double *dd_pool, int *head,
                         int reserved_shm_size)
 {
-    int sq_id = threadIdx.x;
-    int nsq_per_block = blockDim.x;
-    int gout_id = threadIdx.y;
-    int gout_stride = blockDim.y;
-    int threads = blockDim.x * blockDim.y;
-    int thread_id = threadIdx.x + blockDim.x * threadIdx.y;
-    int64_t *bas_kl_idx = pool + blockIdx.x * QUEUE_DEPTH;
+    setup_context();
+    DECLARE_SHARED(int, ntasks);
+    DECLARE_SHARED(int, pair_ij);
+    DECLARE_SHARED(int, pair_kl0);
+    DECLARE_SHARED(int, cell_j);
+    DECLARE_SHARED(int, ish_cell0);
+    DECLARE_SHARED(int, jsh_cell0);
+    DECLARE_SHARED(int, i0);
+    DECLARE_SHARED(int, j0);
+    DECLARE_SHARED(double, ri, [3]);
+    DECLARE_SHARED(double, rj, [3]);
+    DECLARE_SHARED(double, rjri, [3]);
+    DECLARE_SHARED(double, aij_cache, [2]);
+    DECLARE_SHARED(int, expi);
+    DECLARE_SHARED(int, expj);
+    DYNAMIC_SHARED_PTR(double, shared_memory);
+    int sq_id = threadIdx_x;
+    int nsq_per_block = blockDim_x;
+    int gout_id = threadIdx_y;
+    int gout_stride = blockDim_y;
+    int threads = blockDim_x * blockDim_y;
+    int thread_id = threadIdx_x + blockDim_x * threadIdx_y;
+    int64_t *bas_kl_idx = pool + blockIdx_x * QUEUE_DEPTH;
     int nf = bounds.nfi * bounds.nfj * bounds.nfk * bounds.nfl;
-    double *dd_cache = dd_pool + blockIdx.x * nf * blockDim.x + sq_id;
-    extern __shared__ double shared_memory[];
-    __shared__ int ntasks, pair_ij, pair_kl0;
-    __shared__ int cell_j, ish_cell0, jsh_cell0, i0, j0;
-    __shared__ double ri[3];
-    __shared__ double rj[3];
-    __shared__ double rjri[3];
-    __shared__ double aij_cache[2];
-    __shared__ int expi;
-    __shared__ int expj;
+    double *dd_cache = dd_pool + blockIdx_x * nf * blockDim_x + sq_id;
 
     int *bas = envs.bas;
     double *env = envs.env;
@@ -539,7 +546,7 @@ int PBC_jk_derivatives(double *ejk, double j_factor, double k_factor,
                        float *q_cond_ij, float *q_cond_kl, float *s_cond_ij, float *s_cond_kl,
                        float *diffuse_exps, float *dm_cond, float cutoff,
                        int64_t *pool, double *dd_pool, int nbas_cell0,
-                       int *bas, double omega)
+                       int *bas, double omega, cudaStream_t stream)
 {
     int ish0 = shls_slice[0];
     int jsh0 = shls_slice[2];
@@ -583,16 +590,17 @@ int PBC_jk_derivatives(double *ejk, double j_factor, double k_factor,
     cudaGetDeviceProperties(&prop, 0);
     int workers = prop.multiProcessorCount;
     int *head = (int *)(pool + workers * QUEUE_DEPTH);
-    cudaMemset(head, 0, sizeof(int));
+    cudaMemsetAsync(head, 0, sizeof(int), stream);
 
     if (1){//!rys_ejk_strain_deriv_unrolled(envs, &jk, &bounds, pool, dd_pool)) {
         int quartets_per_block = scheme[0];
         int gout_stride = scheme[1];
         int ij_prims = iprim * jprim;
-        dim3 threads(quartets_per_block, gout_stride);
         int buflen = (nroots*2 + g_size*3 + 6) * quartets_per_block;
         int reserved_shm_size = max(buflen, 6*gout_stride*quartets_per_block);
         buflen = (reserved_shm_size + ij_prims)*sizeof(double);
+        auto blocks = make_grid(workers, 1);
+        auto threads = make_block(quartets_per_block, gout_stride);
         if (buflen > 48000) {
             cudaFuncSetAttribute(rys_ejk_deriv_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, buflen);
             cudaError_t err = cudaGetLastError();
@@ -602,7 +610,7 @@ int PBC_jk_derivatives(double *ejk, double j_factor, double k_factor,
                 return 1;
             }
         }
-        rys_ejk_deriv_kernel<<<workers, threads, buflen>>>(
+        LAUNCH_KERNEL( rys_ejk_deriv_kernel, blocks, threads, buflen, stream,
                 *envs, jk, bounds, sigma, pair_ij_mapping, pair_kl_mapping,
                 bas_mask_idx, Ts_ij_lookup, nimgs, nimgs_uniq_pair, nbas_cell0, nao,
                 q_cond_ij, q_cond_kl, s_cond_ij, s_cond_kl, diffuse_exps,

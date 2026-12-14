@@ -21,6 +21,7 @@ import numpy as np
 import scipy.linalg
 import cupy
 from pyscf import lib
+from gpu4pyscf import BACKEND
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cutensor import contract
 from gpu4pyscf.lib import cusolver
@@ -42,6 +43,12 @@ _kernel_registery = {}
 
 libcupy_helper = load_library('libcupy_helper')
 
+# The grouped_gemm/grouped_dot kernels are provided by CUTLASS, which is
+# NVIDIA-only and not built on ROCm/HIP (BUILD_CUTLASS=OFF). Detect whether the
+# compiled entry points are present; if not, fall back to a portable CuPy
+# implementation (see grouped_dot/grouped_gemm below).
+_has_cutlass_grouped = hasattr(libcupy_helper, 'grouped_dot')
+
 pinned_memory_pool = cupy.cuda.PinnedMemoryPool()
 cupy.cuda.set_pinned_memory_allocator(pinned_memory_pool.malloc)
 
@@ -52,6 +59,11 @@ def pin_memory(array):
     return ret
 
 def release_gpu_stack():
+    # Shrinks the per-thread device stack (cudaLimitStackSize) to reclaim memory.
+    # HIP/ROCm does not support this limit the same way (hipErrorUnknown), so it
+    # is a no-op there; skipping it only forgoes a memory optimization.
+    if BACKEND != 'cuda':
+        return
     cupy.cuda.runtime.deviceSetLimit(0x00, 128)
 
 def print_mem_info():
@@ -113,13 +125,13 @@ def device2host_2d(a_cpu, a_gpu, stream=None):
     if stream is None:
         stream = cupy.cuda.get_current_stream()
     libcupy_helper.async_d2h_2d(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         a_cpu.ctypes.data_as(ctypes.c_void_p),
         ctypes.c_int(a_cpu.strides[0]),
         ctypes.cast(a_gpu.data.ptr, ctypes.c_void_p),
         ctypes.c_int(a_gpu.strides[0]),
         ctypes.c_int(a_gpu.shape[0]),
-        ctypes.c_int(a_gpu.shape[1]))
+        ctypes.c_int(a_gpu.shape[1]),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
 
 # define cupy array with tags
 class CPArrayWithTag(cupy.ndarray):
@@ -216,10 +228,10 @@ def pack_tril(a, stream=None):
             stream = cupy.cuda.get_current_stream()
         a_tril = cupy.empty((counts, n*(n+1)//2), dtype=np.float64)
         err = libcupy_helper.pack_tril(
-            ctypes.cast(stream.ptr, ctypes.c_void_p),
             ctypes.cast(a_tril.data.ptr, ctypes.c_void_p),
             ctypes.cast(a.data.ptr, ctypes.c_void_p),
-            ctypes.c_int(n), ctypes.c_int(counts))
+            ctypes.c_int(n), ctypes.c_int(counts),
+            ctypes.cast(stream.ptr, ctypes.c_void_p))
         if err != 0:
             raise RuntimeError('pack_tril kernel failed')
 
@@ -254,12 +266,12 @@ def unpack_tril(cderi_tril, out=None, stream=None, hermi=1):
     if stream is None:
         stream = cupy.cuda.get_current_stream()
     err = libcupy_helper.unpack_tril(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(cderi_tril.data.ptr, ctypes.c_void_p),
         ctypes.cast(out.data.ptr, ctypes.c_void_p),
         ctypes.c_int(nao),
         ctypes.c_int(count),
-        ctypes.c_int(hermi))
+        ctypes.c_int(hermi),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
     if err != 0:
         raise RuntimeError('failed in unpack_tril kernel')
     if ndim == 1:
@@ -296,7 +308,6 @@ def fill_symmetric(a, pair_addresses, nao, p0=0, p1=None, out=None, stream=None)
     if a.strides[-1] == 8: # a is in row major
         a_stride = a.strides[-2] // a.itemsize
         err = libcupy_helper.decompress_and_fill(
-            ctypes.cast(stream.ptr, ctypes.c_void_p),
             ctypes.cast(out.data.ptr, ctypes.c_void_p),
             ctypes.c_int(out_stride),
             ctypes.cast(a.data.ptr, ctypes.c_void_p),
@@ -304,19 +315,20 @@ def fill_symmetric(a, pair_addresses, nao, p0=0, p1=None, out=None, stream=None)
             ctypes.c_int(len(pair_addresses)),
             ctypes.c_int(nao),
             ctypes.c_int(a_stride),
-            ctypes.c_int(p0), ctypes.c_int(p1))
+            ctypes.c_int(p0), ctypes.c_int(p1),
+            ctypes.cast(stream.ptr, ctypes.c_void_p))
         if err != 0:
             raise RuntimeError('decompress_and_fill failed')
     else: # a is in column major
         err = libcupy_helper.decompress_and_transpose(
-            ctypes.cast(stream.ptr, ctypes.c_void_p),
             ctypes.cast(out.data.ptr, ctypes.c_void_p),
             ctypes.c_int(out_stride), ctypes.cast(a.data.ptr, ctypes.c_void_p),
             ctypes.cast(pair_addresses.data.ptr, ctypes.c_void_p),
             ctypes.c_int(len(pair_addresses)),
             ctypes.c_int(nao),
             ctypes.c_int(p0), ctypes.c_int(p1),
-            ctypes.c_int(1), ctypes.c_int(0))
+            ctypes.c_int(1), ctypes.c_int(0),
+            ctypes.cast(stream.ptr, ctypes.c_void_p))
         if err != 0:
             raise RuntimeError('decompress_and_transpose failed')
     return out
@@ -342,13 +354,13 @@ def add_sparse(a, b, indices):
 
     stream = cupy.cuda.get_current_stream()
     err = libcupy_helper.add_sparse(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(a.data.ptr, ctypes.c_void_p),
         ctypes.cast(b.data.ptr, ctypes.c_void_p),
         ctypes.cast(indices.data.ptr, ctypes.c_void_p),
         ctypes.c_int(n),
         ctypes.c_int(m),
-        ctypes.c_int(count)
+        ctypes.c_int(count),
+        ctypes.cast(stream.ptr, ctypes.c_void_p)
     )
     if err != 0:
         raise RuntimeError('failed in sparse_add2d')
@@ -367,12 +379,12 @@ def dist_matrix(x, y, out=None):
 
     stream = cupy.cuda.get_current_stream()
     err = libcupy_helper.dist_matrix(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(out.data.ptr, ctypes.c_void_p),
         ctypes.cast(x.data.ptr, ctypes.c_void_p),
         ctypes.cast(y.data.ptr, ctypes.c_void_p),
         ctypes.c_int(m),
-        ctypes.c_int(n)
+        ctypes.c_int(n),
+        ctypes.cast(stream.ptr, ctypes.c_void_p)
     )
     if err != 0:
         raise RuntimeError('failed in calculating distance matrix')
@@ -413,7 +425,6 @@ def block_c2s_diag(angular, counts):
 
     stream = cupy.cuda.get_current_stream()
     err = libcupy_helper.block_diag(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(cart2sph.data.ptr, ctypes.c_void_p),
         ctypes.c_int(ncart),
         ctypes.c_int(nsph),
@@ -422,6 +433,7 @@ def block_c2s_diag(angular, counts):
         ctypes.cast(offsets.data.ptr, ctypes.c_void_p),
         ctypes.cast(rows.data.ptr, ctypes.c_void_p),
         ctypes.cast(cols.data.ptr, ctypes.c_void_p),
+        ctypes.cast(stream.ptr, ctypes.c_void_p),
     )
     if err != 0:
         raise RuntimeError('failed in block_diag kernel')
@@ -450,7 +462,6 @@ def block_diag(blocks, out=None):
     data = cupy.concatenate([x.ravel() for x in blocks])
     stream = cupy.cuda.get_current_stream()
     err = libcupy_helper.block_diag(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(out.data.ptr, ctypes.c_void_p),
         ctypes.c_int(m),
         ctypes.c_int(n),
@@ -459,6 +470,7 @@ def block_diag(blocks, out=None):
         ctypes.cast(offsets.data.ptr, ctypes.c_void_p),
         ctypes.cast(rows.data.ptr, ctypes.c_void_p),
         ctypes.cast(cols.data.ptr, ctypes.c_void_p),
+        ctypes.cast(stream.ptr, ctypes.c_void_p),
     )
     if err != 0:
         raise RuntimeError('failed in block_diag kernel')
@@ -484,13 +496,13 @@ def take_last2d(a, indices, out=None):
     indices_int32 = cupy.asarray(indices, dtype='int32')
     stream = cupy.cuda.get_current_stream()
     err = libcupy_helper.take_last2d(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(out.data.ptr, ctypes.c_void_p),
         ctypes.cast(a.data.ptr, ctypes.c_void_p),
         ctypes.cast(indices_int32.data.ptr, ctypes.c_void_p),
         ctypes.c_int(count),
         ctypes.c_int(nidx),
-        ctypes.c_int(nao)
+        ctypes.c_int(nao),
+        ctypes.cast(stream.ptr, ctypes.c_void_p)
     )
     if err != 0:
         raise RuntimeError('failed in take_last2d kernel')
@@ -516,14 +528,35 @@ def takebak(out, a, indices, axis=-1):
     indices_int32 = cupy.asarray(indices, dtype=cupy.int32)
     stream = cupy.cuda.get_current_stream()
     err = libcupy_helper.takebak(
-        ctypes.c_void_p(stream.ptr),
         ctypes.c_void_p(out.data.ptr), a.ctypes,
         ctypes.c_void_p(indices_int32.data.ptr),
-        ctypes.c_int(count), ctypes.c_int(n_o), ctypes.c_int(n_a)
+        ctypes.c_int(count), ctypes.c_int(n_o), ctypes.c_int(n_a),
+        ctypes.c_void_p(stream.ptr)
     )
     if err != 0: # Not the mapped host memory
         out[...,indices] = cupy.asarray(a)
     return out
+
+def transpose_copy(a, out):
+    """Copy a.T into out
+    """
+    assert a.ndim == out.ndim == 2
+    assert a.dtype == out.dtype
+    assert a.flags.c_contiguous
+    assert out.shape == a.shape[::-1]
+    if a.size == 0:
+        return out
+    itemsize = a.dtype.itemsize
+    err = libcupy_helper.transpose_copy(
+        ctypes.c_void_p(out.data.ptr), ctypes.c_void_p(a.data.ptr),
+        ctypes.c_size_t(out.strides[0] // itemsize),
+        ctypes.c_size_t(a.shape[0]), ctypes.c_size_t(a.shape[1]),
+        ctypes.c_int(a.dtype == np.complex128),
+        ctypes.c_void_p(cupy.cuda.get_current_stream().ptr))
+    if err:
+        raise RuntimeError('transpose_copy kernel failed')
+    return out
+
 
 def transpose_sum(a, stream=None, inplace=True, hermi=1):
     '''
@@ -549,9 +582,9 @@ def transpose_sum(a, stream=None, inplace=True, hermi=1):
         fn = libcupy_helper.transpose_dsum
     else:
         fn = libcupy_helper.transpose_zsum
-    err = fn(ctypes.cast(stream.ptr, ctypes.c_void_p),
-             ctypes.cast(a.data.ptr, ctypes.c_void_p),
-             ctypes.c_int(n), ctypes.c_int(count), ctypes.c_int(hermi))
+    err = fn(ctypes.cast(a.data.ptr, ctypes.c_void_p),
+             ctypes.c_int(n), ctypes.c_int(count), ctypes.c_int(hermi),
+             ctypes.cast(stream.ptr, ctypes.c_void_p))
     if err != 0:
         raise RuntimeError('failed in transpose_sum kernel')
     if ndim == 2:
@@ -589,10 +622,10 @@ def hermi_triu(mat, hermi=1, inplace=True, stream=None):
     if stream is None:
         stream = cupy.cuda.get_current_stream()
     err = libcupy_helper.fill_triu(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(mat.data.ptr, ctypes.c_void_p),
         ctypes.c_int(n), ctypes.c_int(counts), ctypes.c_int(hermi),
-        ctypes.c_int(dtype))
+        ctypes.c_int(dtype),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
     if err != 0:
         raise RuntimeError('hermi_triu kernel failed')
     return mat
@@ -609,11 +642,11 @@ def copy_symmetric(a, i_addr, j_addr, stream=None):
     i_addr = cupy.asarray(i_addr, dtype=np.int32)
     j_addr = cupy.asarray(j_addr, dtype=np.int32)
     err = libcupy_helper.copy_symmetric(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(a.data.ptr, ctypes.c_void_p),
         ctypes.cast(i_addr.data.ptr, ctypes.c_void_p),
         ctypes.cast(j_addr.data.ptr, ctypes.c_void_p),
-        ctypes.c_int(npairs), ctypes.c_int(N1), ctypes.c_int(N2))
+        ctypes.c_int(npairs), ctypes.c_int(N1), ctypes.c_int(N2),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
     if err != 0:
         raise RuntimeError('copy_symmetric kernel failed')
     return a
@@ -629,12 +662,12 @@ def scatter_add(a, idx, b, alpha=1, stream=None):
         ncol *= 2
     idx = cupy.asarray(idx, dtype=np.int32)
     err = libcupy_helper.scatter_add(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(a.data.ptr, ctypes.c_void_p),
         ctypes.cast(b.data.ptr, ctypes.c_void_p),
         ctypes.cast(idx.data.ptr, ctypes.c_void_p),
         ctypes.c_double(alpha),
-        ctypes.c_int(nrow), ctypes.c_int(ncol))
+        ctypes.c_int(nrow), ctypes.c_int(ncol),
+        ctypes.cast(stream.ptr, ctypes.c_void_p))
     if err != 0:
         raise RuntimeError('scatter_add kernel failed')
     return a
@@ -666,12 +699,12 @@ def cart2sph(t, axis=0, ang=1, out=None, stream=None):
     if stream is None:
         stream = cupy.cuda.get_current_stream()
     err = libcupy_helper.cart2sph(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(t_cart.data.ptr, ctypes.c_void_p),
         ctypes.cast(out.data.ptr, ctypes.c_void_p),
         ctypes.c_int(i3),
         ctypes.c_int(count),
-        ctypes.c_int(ang)
+        ctypes.c_int(ang),
+        ctypes.cast(stream.ptr, ctypes.c_void_p)
     )
     if err != 0:
         raise RuntimeError('failed in cart2sph kernel')
@@ -875,6 +908,13 @@ if _MAX_MEMORY is None and __config__.MAX_MEMORY != 4000:
     # use that value when the environment variable is not set.
     _MAX_MEMORY = __config__.MAX_MEMORY
 
+def zero_fill(a):
+    '''Fill a contiguous numeric NumPy array with zeros using CPU OpenMP threads.'''
+    assert isinstance(a, np.ndarray)
+    assert a.flags.c_contiguous or a.flags.f_contiguous
+    libcupy_helper.zero_fill(ctypes.c_void_p(a.ctypes.data), ctypes.c_size_t(a.nbytes))
+    return a
+
 def empty_mapped(shape, dtype=float, order='C'):
     '''(experimental)
     Returns a new, uninitialized NumPy array with the given shape and dtype.
@@ -899,6 +939,68 @@ def empty_mapped(shape, dtype=float, order='C'):
         cupy.cuda.PinnedMemory(nbytes, cupy.cuda.runtime.hostAllocMapped), 0)
     out = np.ndarray(shape, dtype=dtype, buffer=mem, order=order)
     return out
+
+def mapped_view(a):
+    '''Return a CuPy view of an existing mapped NumPy allocation, without copying.
+
+    Parameters
+    ----------
+    a : numpy.ndarray
+        Writable C- or F-contiguous array backed by GPU-mapped pinned host
+        memory, for example an array returned by :func:`empty_mapped`.
+        Its dtype must be supported by CuPy. Ordinary NumPy allocations are
+        not registered or mapped by this function. To access a strided slice,
+        create the view of the contiguous array first, then slice that view.
+
+    Returns
+    -------
+    cupy.ndarray
+        Array with the same shape, dtype and strides, on the current device.
+        It aliases the host storage: no device data buffer is allocated and
+        no data is transferred when the view is created. The view retains
+        ``a`` as its owner, keeping the host allocation alive. Empty arrays
+        produce an empty view without querying a host pointer.
+
+    Notes
+    -----
+    The device pointer is obtained from CUDA's attributes for the mapped
+    allocation and wrapped in ``cupy.cuda.UnownedMemory``. This API is
+    available in CuPy 13; CuPy 14 is not required.
+
+    GPU kernels can read and write this host allocation directly. For a
+    discrete GPU these accesses still transfer bytes over the CPU-GPU
+    interconnect, so mapped memory does not provide device-memory bandwidth.
+    "Zero-copy" here means that no separate device mirror or host staging
+    buffer is needed. Creating the view does not migrate the data to the GPU.
+
+    This function does not synchronize. Finish GPU writes before reading the
+    corresponding host data, and finish GPU reads before modifying that data
+    on the CPU. Synchronize the stream performing the accesses (or use an
+    appropriate event). Keep the view alive until its GPU operations finish.
+    The allocation must be accessible from the current GPU; creating a view
+    does not enable access from other devices.
+
+    Examples
+    --------
+    >>> host = empty_mapped((100, 200))
+    >>> device_view = mapped_view(host)
+    >>> device_view[:, 20:40] = 1.0
+    >>> cupy.cuda.get_current_stream().synchronize()
+    >>> np.all(host[:, 20:40] == 1.0)
+    True
+    '''
+    assert isinstance(a, np.ndarray)
+    assert a.flags.c_contiguous or a.flags.f_contiguous
+    assert a.flags.writeable
+    ptr = 0
+    if a.size:
+        ptr = cupy.cuda.runtime.pointerGetAttributes(a.ctypes.data).devicePointer
+        if not ptr:
+            raise ValueError('Input must be GPU-mapped host memory')
+    mem = cupy.cuda.UnownedMemory(
+        ptr, a.nbytes, a, device_id=cupy.cuda.device.get_device_id())
+    return cupy.ndarray(a.shape, dtype=a.dtype, strides=a.strides,
+                        memptr=cupy.cuda.MemoryPointer(mem, 0))
 
 def ndarray(shape, dtype=np.float64, buffer=None):
     '''
@@ -965,7 +1067,7 @@ def cond(a, sympos=False, verbose=logger.WARN):
 
     else:
         if sympos:
-            s = cupy.linalg.eigvalsh(a)
+            s = cusolver.eigh_std(a)[0]
             if s[0] > 0:
                 return s[-1] / s[0]
             else:
@@ -987,6 +1089,15 @@ def grouped_dot(As, Bs, Cs=None):
     assert As[0].flags.c_contiguous
     assert Bs[0].flags.c_contiguous
     groups = len(As)
+
+    if not _has_cutlass_grouped:
+        # Portable fallback (e.g. ROCm/HIP): einsum('ik,jk->ij', A, B) = A @ B.T
+        if Cs is None:
+            return [As[i] @ Bs[i].T for i in range(groups)]
+        for i in range(groups):
+            Cs[i][:] = As[i] @ Bs[i].T
+        return Cs
+
     Ms, Ns, Ks = [], [], []
     for a, b in zip(As, Bs):
         Ms.append(a.shape[0])
@@ -1027,7 +1138,6 @@ def grouped_dot(As, Bs, Cs=None):
 
     stream = cupy.cuda.get_current_stream()
     err = libcupy_helper.grouped_dot(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(Cs_ptr.ctypes.data, ctypes.c_void_p),
         ctypes.cast(As_ptr.ctypes.data, ctypes.c_void_p),
         ctypes.cast(Bs_ptr.ctypes.data, ctypes.c_void_p),
@@ -1035,7 +1145,8 @@ def grouped_dot(As, Bs, Cs=None):
         ctypes.cast(Ns.ctypes.data, ctypes.c_void_p),
         ctypes.cast(Ks.ctypes.data, ctypes.c_void_p),
         ctypes.cast(cutlass_space.data.ptr, ctypes.c_void_p),
-        ctypes.c_int(groups)
+        ctypes.c_int(groups),
+        ctypes.cast(stream.ptr, ctypes.c_void_p)
     )
     if err != 0:
         raise RuntimeError('failed in grouped_gemm kernel')
@@ -1055,6 +1166,15 @@ def grouped_gemm(As, Bs, Cs=None):
     assert As[0].flags.c_contiguous
     assert Bs[0].flags.c_contiguous
     groups = len(As)
+
+    if not _has_cutlass_grouped:
+        # Portable fallback (e.g. ROCm/HIP): einsum('ki,kj->ij', A, B) = A.T @ B
+        if Cs is None:
+            return [As[i].T @ Bs[i] for i in range(groups)]
+        for i in range(groups):
+            Cs[i][:] = As[i].T @ Bs[i]
+        return Cs
+
     Ms, Ns, Ks = [], [], []
     for a, b in zip(As, Bs):
         Ms.append(a.shape[1])
@@ -1081,14 +1201,14 @@ def grouped_gemm(As, Bs, Cs=None):
 
     stream = cupy.cuda.get_current_stream()
     err = libcupy_helper.grouped_gemm(
-        ctypes.cast(stream.ptr, ctypes.c_void_p),
         ctypes.cast(Cs_ptr.ctypes.data, ctypes.c_void_p),
         ctypes.cast(As_ptr.ctypes.data, ctypes.c_void_p),
         ctypes.cast(Bs_ptr.ctypes.data, ctypes.c_void_p),
         ctypes.cast(Ms.ctypes.data, ctypes.c_void_p),
         ctypes.cast(Ns.ctypes.data, ctypes.c_void_p),
         ctypes.cast(Ks.ctypes.data, ctypes.c_void_p),
-        ctypes.c_int(groups)
+        ctypes.c_int(groups),
+        ctypes.cast(stream.ptr, ctypes.c_void_p)
     )
     if err != 0:
         raise RuntimeError('failed in grouped_gemm kernel')
@@ -1270,6 +1390,9 @@ def vec_dot(vec1, vec2):
     vec2 = cupy.asarray(vec2)
     assert vec1.dtype == vec2.dtype == cupy.float64
     assert vec1.shape == vec2.shape
+    if BACKEND != 'cuda':
+        # The CUDA JIT reduction assumes 32-lane warps and a 32-bit mask.
+        return cupy.dot(vec1.ravel(), vec2.ravel())
     n = vec1.size
 
     fn_name = 'vec_dot_kernel_order'
@@ -1435,7 +1558,7 @@ def eigh(a, b=None, overwrite=False):
             e = asarray(e)
             c = asarray(c)
             return e, c
-        return cupy.linalg.eigh(a)
+        return cusolver.eigh_std(a)
 
     if a.shape[0] > cusolver.MAX_EIGH_DIM:
         if not SCIPY_EIGH_FOR_LARGE_ARRAYS:

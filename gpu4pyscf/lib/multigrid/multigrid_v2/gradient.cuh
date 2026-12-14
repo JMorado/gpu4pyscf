@@ -52,8 +52,8 @@ __global__ void evaluate_xc_kernel(
   constexpr int n_dimensions = 3;
 
   const int xc_weights_stride = mesh_a * mesh_b * mesh_c;
-  const int density_matrix_stride = n_i_functions * n_j_functions;
-  const int density_matrix_channel_stride =
+  const int64_t density_matrix_stride = (int64_t)n_i_functions * n_j_functions;
+  const int64_t density_matrix_channel_stride =
       density_matrix_stride * n_difference_images;
 
   const int block_index = sorted_block_index[blockIdx.x];
@@ -140,7 +140,7 @@ __global__ void evaluate_xc_kernel(
     const int image_index = image_indices[i_pair];
     const int image_index_i = image_index / n_images;
     const int image_index_j = image_index % n_images;
-    const int image_difference_index = image_pair_difference_index[image_index];
+    const int64_t image_difference_index = (int64_t)image_pair_difference_index[image_index];
 
     const int i_shell = i_shells[i_shell_index];
     const int i_function = shell_to_ao_indices[i_shell];
@@ -403,7 +403,7 @@ __global__ void evaluate_xc_kernel(
 
 #define xc_gradient_kernel_macro(li, lj)                                       \
   evaluate_xc_kernel<KernelType, n_channels, li, lj, is_non_orthogonal>        \
-      <<<block_grid, block_size>>>(                                            \
+      <<<block_grid, block_size, 0, stream>>>(                                 \
           gradient, xc_weights, density_matrices, non_trivial_pairs, i_shells, \
           j_shells, n_j_shells, shell_to_ao_indices, n_i_functions,            \
           n_j_functions, sorted_pairs_per_local_grid,                          \
@@ -430,7 +430,7 @@ int evaluate_xc_driver(
     const int *image_indices, const double *vectors_to_neighboring_images,
     const int n_images, const int *image_pair_difference_index,
     const int n_difference_images, const int *mesh, const int *atm,
-    const int *bas, const double *env) {
+    const int *bas, const double *env, cudaStream_t stream) {
   dim3 block_size(BLOCK_DIM_XYZ, BLOCK_DIM_XYZ, BLOCK_DIM_XYZ);
   int mesh_a = mesh[0];
   int mesh_b = mesh[1];
@@ -497,8 +497,8 @@ __global__ void evaluate_xc_with_tau_kernel(
   constexpr int n_dimensions = 3;
 
   const int xc_weights_stride = mesh_a * mesh_b * mesh_c;
-  const int density_matrix_stride = n_i_functions * n_j_functions;
-  const int density_matrix_channel_stride =
+  const int64_t density_matrix_stride = (int64_t)n_i_functions * n_j_functions;
+  const int64_t density_matrix_channel_stride =
       density_matrix_stride * n_difference_images;
 
   const int block_index = sorted_block_index[blockIdx.x];
@@ -590,7 +590,7 @@ __global__ void evaluate_xc_with_tau_kernel(
     const int image_index = image_indices[i_pair];
     const int image_index_i = image_index / n_images;
     const int image_index_j = image_index % n_images;
-    const int image_difference_index = image_pair_difference_index[image_index];
+    const int64_t image_difference_index = (int64_t)image_pair_difference_index[image_index];
 
     const int i_shell = i_shells[i_shell_index];
     const int i_function = shell_to_ao_indices[i_shell];
@@ -989,7 +989,7 @@ __global__ void evaluate_xc_with_tau_kernel(
 
 #define xc_with_tau_gradient_kernel_macro(li, lj)                              \
   evaluate_xc_with_tau_kernel<KernelType, n_channels, li, lj,                  \
-                              is_non_orthogonal><<<block_grid, block_size>>>(  \
+                              is_non_orthogonal><<<block_grid, block_size, 0, stream>>>(\
       gradient, xc_weights, density_matrices, non_trivial_pairs, i_shells,     \
       j_shells, n_j_shells, shell_to_ao_indices, n_i_functions, n_j_functions, \
       sorted_pairs_per_local_grid, accumulated_n_pairs_per_local_grid,         \
@@ -1015,7 +1015,7 @@ int evaluate_xc_with_tau_driver(
     const int *image_indices, const double *vectors_to_neighboring_images,
     const int n_images, const int *image_pair_difference_index,
     const int n_difference_images, const int *mesh, const int *atm,
-    const int *bas, const double *env) {
+    const int *bas, const double *env, cudaStream_t stream) {
   dim3 block_size(BLOCK_DIM_XYZ, BLOCK_DIM_XYZ, BLOCK_DIM_XYZ);
   int mesh_a = mesh[0];
   int mesh_b = mesh[1];

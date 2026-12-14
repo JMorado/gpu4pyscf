@@ -14,267 +14,16 @@
  * limitations under the License.
  */
 
-template <int order> __device__
-void type2_facs_rad(double* facs, const int LIC, const int np, const double rca,
-                    const double *ci, const double *ai){
-    double root = 0.0;
-    if (threadIdx.x < NGAUSS){
-        root = r128[threadIdx.x];
-    }
-    const double r = root - rca;
-    const double r2 = r*r;
-    for (int j = 0; j <= LIC; j++){
-        facs[j] = 0.0;
-    }
-
-    for (int ip = 0; ip < np; ip++){
-        const double ka = 2.0 * ai[ip] * rca;
-        const double ar2 = ai[ip] * r2;
-
-        double buf[AO_LMAX+ECP_LMAX+order+1];
-        if (ar2 > EXPCUTOFF + 6.0){
-            for (int j = 0; j <= LIC; j++){
-                buf[j] = 0.0;
-            }
-        } else {
-            const double t1 = exp(-ar2);
-            _ine(buf, LIC, ka*root);
-            for (int j = 0; j <= LIC; j++){
-                buf[j] *= t1;
-            }
-        }
-        const double c = pow(-2.0*ai[ip], order) * ci[ip];
-        for (int j = 0; j <= LIC; j++){
-            facs[j] += c * buf[j];
-        }
-    }
-}
-
-__device__
-void type2_facs_omega(double* __restrict__ omega, const int LI, const int LC, double *r){
-    double unitr[3];
-    if (r[0]*r[0] + r[1]*r[1] + r[2]*r[2] < 1e-16){
-        unitr[0] = 0;
-        unitr[1] = 0;
-        unitr[2] = 0;
-    } else {
-        double norm_r = -rnorm3d(r[0], r[1], r[2]);
-        unitr[0] = r[0] * norm_r;
-        unitr[1] = r[1] * norm_r;
-        unitr[2] = r[2] * norm_r;
-    }
-
-    // LC + (i+j+k) + (LI + LC) needs to be even
-    // When i+j+k + LC is even
-    for (int n = threadIdx.x; n < (LI+1)*(LI+1)*(LI+1); n+=blockDim.x){
-        const int i = n/(LI+1)/(LI+1);
-        const int j = n/(LI+1)%(LI+1);
-        const int k = n%(LI+1);
-        if (i+j+k > LI || (i+j+k+LC)%2 == 1){
-            continue;
-        }
-
-        const int LI_i = LI-i;
-        const int ioff = (LI_i)*(LI_i+1)*(LI_i+2)/6;
-        const int joff = (LI_i-j)*(LI_i-j+1)/2;
-        const int blk = (LI+LC+2)/2 * (LC*2+1);
-        double *pomega = omega + (ioff+joff+k)*blk;
-
-        //for (int lmb = need_even; lmb <= LI+LC; lmb+=2){
-        if (LI+LC >= 0)  {type2_ang_nuc_l<0>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if (LI+LC >= 2)  {type2_ang_nuc_l<2>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if (LI+LC >= 4)  {type2_ang_nuc_l<4>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if (LI+LC >= 6)  {type2_ang_nuc_l<6>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if (LI+LC >= 8)  {type2_ang_nuc_l<8>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if (LI+LC >= 10) {type2_ang_nuc_l<10>(pomega, LC, i, j, k, unitr); pomega+=(2*LC+1);}
-    }
-
-    // When i+j+k + LC is odd
-    for (int n = threadIdx.x; n < (LI+1)*(LI+1)*(LI+1); n+=blockDim.x){
-        const int i = n/(LI+1)/(LI+1);
-        const int j = n/(LI+1)%(LI+1);
-        const int k = n%(LI+1);
-        if (i+j+k > LI || (i+j+k+LC)%2 == 0){
-            continue;
-        }
-        const int LI_i = LI-i;
-        const int ioff = (LI_i)*(LI_i+1)*(LI_i+2)/6;
-        const int joff = (LI_i-j)*(LI_i-j+1)/2;
-        const int blk = (LI+LC+2)/2 * (LC*2+1);
-        double *pomega = omega + (ioff+joff+k)*blk;
-
-        //for (int lmb = need_even; lmb <= LI+LC; lmb+=2){
-        if (LI+LC >= 1)  {type2_ang_nuc_l<1>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if (LI+LC >= 3)  {type2_ang_nuc_l<3>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if (LI+LC >= 5)  {type2_ang_nuc_l<5>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if (LI+LC >= 7)  {type2_ang_nuc_l<7>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if (LI+LC >= 9)  {type2_ang_nuc_l<9>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-    }
-    __syncthreads();
-}
-
-template <int LI, int LC> __device__
-void type2_facs_omega(double* __restrict__ omega, double *r){
-    double unitr[3];
-    if (r[0]*r[0] + r[1]*r[1] + r[2]*r[2] < 1e-16){
-        unitr[0] = 0;
-        unitr[1] = 0;
-        unitr[2] = 0;
-    } else {
-        double norm_r = -rnorm3d(r[0], r[1], r[2]);
-        unitr[0] = r[0] * norm_r;
-        unitr[1] = r[1] * norm_r;
-        unitr[2] = r[2] * norm_r;
-    }
-
-    // LC + (i+j+k) + (LI + LC) needs to be even
-    // When i+j+k + LC is even
-    for (int n = threadIdx.x; n < (LI+1)*(LI+1)*(LI+1); n+=blockDim.x){
-        const int i = n/(LI+1)/(LI+1);
-        const int j = n/(LI+1)%(LI+1);
-        const int k = n%(LI+1);
-        if (i+j+k > LI || (i+j+k+LC)%2 == 1){
-            continue;
-        }
-
-        const int LI_i = LI-i;
-        const int ioff = (LI_i)*(LI_i+1)*(LI_i+2)/6;
-        const int joff = (LI_i-j)*(LI_i-j+1)/2;
-        constexpr int blk = (LI+LC+2)/2 * (LC*2+1);
-        double *pomega = omega + (ioff+joff+k)*blk;
-
-        //for (int lmb = need_even; lmb <= LI+LC; lmb+=2){
-        if constexpr (LI+LC >= 0)  {type2_ang_nuc_l<0>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if constexpr (LI+LC >= 2)  {type2_ang_nuc_l<2>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if constexpr (LI+LC >= 4)  {type2_ang_nuc_l<4>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if constexpr (LI+LC >= 6)  {type2_ang_nuc_l<6>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if constexpr (LI+LC >= 8)  {type2_ang_nuc_l<8>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if constexpr (LI+LC >= 10) {type2_ang_nuc_l<10>(pomega, LC, i, j, k, unitr); pomega+=(2*LC+1);}
-    }
-
-    // When i+j+k + LC is odd
-    for (int n = threadIdx.x; n < (LI+1)*(LI+1)*(LI+1); n+=blockDim.x){
-        const int i = n/(LI+1)/(LI+1);
-        const int j = n/(LI+1)%(LI+1);
-        const int k = n%(LI+1);
-        if (i+j+k > LI || (i+j+k+LC)%2 == 0){
-            continue;
-        }
-        const int LI_i = LI-i;
-        const int ioff = (LI_i)*(LI_i+1)*(LI_i+2)/6;
-        const int joff = (LI_i-j)*(LI_i-j+1)/2;
-        constexpr int blk = (LI+LC+2)/2 * (LC*2+1);
-        double *pomega = omega + (ioff+joff+k)*blk;
-
-        //for (int lmb = need_even; lmb <= LI+LC; lmb+=2){
-        if constexpr (LI+LC >= 1)  {type2_ang_nuc_l<1>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if constexpr (LI+LC >= 3)  {type2_ang_nuc_l<3>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if constexpr (LI+LC >= 5)  {type2_ang_nuc_l<5>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if constexpr (LI+LC >= 7)  {type2_ang_nuc_l<7>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-        if constexpr (LI+LC >= 9)  {type2_ang_nuc_l<9>(pomega, LC, i, j, k, unitr);  pomega+=(2*LC+1);}
-    }
-}
-
-
-__device__
-void type2_ang(double * __restrict__ facs, const int LI, const int LC, double *rca, double *omega){
-    const int LI1 = LI+1;
-    const int nfi = LI1*(LI1+1)/2;
-    const int LCC1 = (2*LC+1);
-    const int LIC1 = LI+LC+1;
-    const int BLK = (LIC1+1)/2 * LCC1;
-
-    constexpr int NF_MAX_IP = (AO_LMAX_IP+1)*(AO_LMAX_IP+2)/2;
-    double fi[NF_MAX_IP*3];
-    cache_fac(fi, LI, rca);
-
-    // i,j,k,ijkmn->(i+j+k)pmn
-    for (int pmn = threadIdx.x; pmn < nfi*LIC1; pmn+=blockDim.x){
-        const int m = pmn/nfi;
-        const int p = pmn%nfi;
-
-        const int iy = _cart_pow_y[p];
-        const int iz = _cart_pow_z[p];
-        const int ix = LI - iy - iz;
-
-        const int ix_off = (ix+1)*ix/2;
-        const int iy_off = (iy+1)*iy/2 + nfi;
-        const int iz_off = (iz+1)*iz/2 + nfi*2;
-
-        double ang_pmn[AO_LMAX_IP+1];
-        for (int i = 0; i < AO_LMAX_IP+1; i++){
-            ang_pmn[i] = 0.0;
-        }
-
-        for (int i = 0; i <= ix; i++){
-        for (int j = 0; j <= iy; j++){
-        for (int k = 0; k <= iz; k++){
-            const int ijk = i+j+k;
-            const double fac = fi[i+ix_off] * fi[j+iy_off] * fi[k+iz_off];
-            const int LI_i = LI-i;
-            const int ioff = (LI_i)*(LI_i+1)*(LI_i+2)/6;
-            const int joff = (LI_i-j)*(LI_i-j+1)/2;
-            double *pomega = omega + (ioff+joff+k)*BLK;
-            if ((LC+ijk)%2 == m%2){
-                ang_pmn[ijk] += fac * pomega[m/2*LCC1];
-            }
-        }}}
-
-        for (int i = 0; i <= LI; i++){
-            facs[i*nfi*LIC1 + p*LIC1 + m] = ang_pmn[i];
-        }
-    }
-}
-
-template <int LI, int LC> __device__
-void type2_ang(double * __restrict__ facs, double *rca, double *omega){
-    constexpr int LI1 = LI+1;
-    constexpr int nfi = LI1*(LI1+1)/2;
-    constexpr int LCC1 = (2*LC+1);
-    constexpr int LIC1 = LI+LC+1;
-    constexpr int BLK = (LIC1+1)/2 * LCC1;
-
-    constexpr int NF = (LI+1)*(LI+2)/2;
-    double fi[NF*3];
-    cache_fac<LI>(fi, rca);
-
-    // i,j,k,ijkmn->(i+j+k)pmn
-    for (int pmn = threadIdx.x; pmn < nfi*LIC1; pmn+=blockDim.x){
-        const int m = pmn/nfi;
-        const int p = pmn%nfi;
-
-        const int iy = _cart_pow_y[p];
-        const int iz = _cart_pow_z[p];
-        const int ix = LI - iy - iz;
-
-        const int ix_off = (ix+1)*ix/2;
-        const int iy_off = (iy+1)*iy/2 + nfi;
-        const int iz_off = (iz+1)*iz/2 + nfi*2;
-
-        double ang_pmn[LI+1];
-        for (int i = 0; i < LI+1; i++){
-            ang_pmn[i] = 0.0;
-        }
-
-        for (int i = 0; i <= ix; i++){
-        for (int j = 0; j <= iy; j++){
-        for (int k = 0; k <= iz; k++){
-            const int ijk = i+j+k;
-            const double fac = fi[i+ix_off] * fi[j+iy_off] * fi[k+iz_off];
-            const int LI_i = LI-i;
-            const int ioff = (LI_i)*(LI_i+1)*(LI_i+2)/6;
-            const int joff = (LI_i-j)*(LI_i-j+1)/2;
-            double *pomega = omega + (ioff+joff+k)*BLK;
-            if ((LC+ijk)%2 == m%2){
-                ang_pmn[ijk] += fac * pomega[m/2*LCC1];
-            }
-        }}}
-
-        for (int i = 0; i <= LI; i++){
-            facs[i*nfi*LIC1 + p*LIC1 + m] = ang_pmn[i];
-        }
-    }
-}
+#include <stdio.h>
+#include "gpu_compat.h"
+#include "ecp.h"
+#include "ecp_launchers.h"
+#include "bessel.cuh"
+#include "cart2sph.cuh"
+#include "gauss_chebyshev.cuh"
+#include "common.cuh"
+#include "type2_ang_nuc.cuh"
+#include "ecp_type2.cuh"
 
 template <int LI, int LJ, int LC> __global__
 void type2_cart(double * __restrict__ gctr,
@@ -283,7 +32,8 @@ void type2_cart(double * __restrict__ gctr,
                 const int *ecpbas, const int *ecploc,
                 const int *atm, const int *bas, const double *env)
 {
-    const int task_id = blockIdx.x;
+    setup_context();
+    const int task_id = blockIdx_x;
     if (task_id >= ntasks){
         return;
     }
@@ -315,8 +65,8 @@ void type2_cart(double * __restrict__ gctr,
     constexpr int BLKI = (LIC1+1)/2 * LCC1;
     constexpr int BLKJ = (LJC1+1)/2 * LCC1;
 
-    __shared__ double omegai[LI1*(LI1+1)*(LI1+2)/6 * BLKI];
-    __shared__ double omegaj[LJ1*(LJ1+1)*(LJ1+2)/6 * BLKJ];
+    DECLARE_SHARED(double, omegai, [LI1*(LI1+1)*(LI1+2)/6 * BLKI]);
+    DECLARE_SHARED(double, omegaj, [LJ1*(LJ1+1)*(LJ1+2)/6 * BLKJ]);
 
     type2_facs_omega<LI, LC>(omegai, rca);
     type2_facs_omega<LJ, LC>(omegaj, rcb);
@@ -337,7 +87,7 @@ void type2_cart(double * __restrict__ gctr,
     double radj[LJC1];
     type2_facs_rad<0>(radj, LJ+LC, npj, dcb, cj, aj);
 
-    __shared__ double rad_all[(LI+LJ+1) * LIC1 * LJC1];
+    DECLARE_SHARED(double, rad_all, [(LI+LJ+1) * LIC1 * LJC1]);
     set_shared_memory(rad_all, (LI+LJ+1)*LIC1*LJC1);
 
     double ur = 0.0;
@@ -347,8 +97,8 @@ void type2_cart(double * __restrict__ gctr,
     }
 
     double root = 0.0;
-    if (threadIdx.x < NGAUSS){
-        root = r128[threadIdx.x];
+    if (threadIdx_x < NGAUSS){
+        root = r128[threadIdx_x];
     }
     for (int p = 0; p <= LI+LJ; p++){
         double *prad = rad_all + p*LIC1*LJC1;
@@ -363,8 +113,8 @@ void type2_cart(double * __restrict__ gctr,
     constexpr int nfi = (LI+1) * (LI+2) / 2;
     constexpr int nfj = (LJ+1) * (LJ+2) / 2;
 
-    __shared__ double angi[LI1*nfi*LIC1];
-    __shared__ double angj[LJ1*nfj*LJC1];
+    DECLARE_SHARED(double, angi, [LI1*nfi*LIC1]);
+    DECLARE_SHARED(double, angj, [LJ1*nfj*LJC1]);
 
     const double fac = 16.0 * M_PI * M_PI * _common_fac[LI] * _common_fac[LJ];
 
@@ -379,7 +129,7 @@ void type2_cart(double * __restrict__ gctr,
         type2_ang<LI, LC>(angi, rca, omegai+m);
         type2_ang<LJ, LC>(angj, rcb, omegaj+m);
         __syncthreads();
-        for (int ij = threadIdx.x; ij < nfi*nfj; ij+=blockDim.x){
+        for (int ij = threadIdx_x; ij < nfi*nfj; ij+=blockDim_x){
             const int i = ij%nfi;
             const int j = ij/nfi;
             double s = 0;
@@ -404,7 +154,7 @@ void type2_cart(double * __restrict__ gctr,
 
     const int ioff = ao_loc[ish];
     const int joff = ao_loc[jsh];
-    for (int ij = threadIdx.x; ij < nfi*nfj; ij+=blockDim.x){
+    for (int ij = threadIdx_x; ij < nfi*nfj; ij+=blockDim_x){
         const int i = ij%nfi;
         const int j = ij/nfi;
         double tmp = reg_gctr[ij/THREADS];
@@ -424,7 +174,8 @@ void type2_cart_general(double * __restrict__ gctr,
                 const int *ecpbas, const int *ecploc,
                 const int *atm, const int *bas, const double *env)
 {
-    const int task_id = blockIdx.x;
+    setup_context();
+    const int task_id = blockIdx_x;
     if (task_id >= ntasks){
         return;
     }
@@ -433,7 +184,7 @@ void type2_cart_general(double * __restrict__ gctr,
     const int jsh = tasks[task_id + ntasks];
     const int ksh = tasks[task_id + 2*ntasks];
 
-    extern __shared__ double smem[];
+    DYNAMIC_SHARED_PTR(double, smem);
 
     const double *ri = env + atm[PTR_COORD+bas[ATOM_OF+ish*BAS_SLOTS]*ATM_SLOTS];
     const double *rj = env + atm[PTR_COORD+bas[ATOM_OF+jsh*BAS_SLOTS]*ATM_SLOTS];
@@ -478,8 +229,8 @@ void type2_cart_general(double * __restrict__ gctr,
     type2_facs_rad<0>(radj, LJ+LC, npj, dcb, cj, aj);
 
     double root = 0.0;
-    if (threadIdx.x < NGAUSS){
-        root = r128[threadIdx.x];
+    if (threadIdx_x < NGAUSS){
+        root = r128[threadIdx_x];
     }
     double* rad_all = smem;
     set_shared_memory(rad_all, (LI+LJ+1)*(LI+LC+1)*(LJ+LC+1));
@@ -511,7 +262,7 @@ void type2_cart_general(double * __restrict__ gctr,
         type2_ang(angj, LJ, LC, rcb, omegaj+m);
         __syncthreads();
 
-        for (int ij = threadIdx.x; ij < nfi*nfj; ij+=blockDim.x){
+        for (int ij = threadIdx_x; ij < nfi*nfj; ij+=blockDim_x){
             const int i = ij%nfi;
             const int j = ij/nfi;
             double s = 0;
@@ -540,7 +291,7 @@ void type2_cart_general(double * __restrict__ gctr,
     const int joff = ao_loc[jsh];
     double *gctr_ij = gctr + ioff + joff*nao;
     double *gctr_ji = gctr + joff + ioff*nao;
-    for (int ij = threadIdx.x; ij < nfi*nfj; ij+=blockDim.x){
+    for (int ij = threadIdx_x; ij < nfi*nfj; ij+=blockDim_x){
         const int i = ij%nfi;
         const int j = ij/nfi;
         double tmp = reg_gctr[ij/THREADS];
@@ -551,4 +302,61 @@ void type2_cart_general(double * __restrict__ gctr,
     }
 
     return;
+}
+
+int ECP_type2_cart(double *gctr,
+            const int *ao_loc, const int nao,
+            const int *tasks, const int ntasks,
+            const int *ecpbas, const int *ecploc,
+            const int *atm, const int *bas, const double *env,
+            const int li, const int lj, const int lc, cudaStream_t stream)
+{
+    // one task per thread block
+    auto threads = make_block(THREADS);
+    auto blocks = make_grid(ntasks);
+    int task_type = li * 100 + lj * 10 + lc;
+    switch (task_type) {
+    case 0:  LAUNCH_KERNEL((type2_cart<0,0,0>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 1:  LAUNCH_KERNEL((type2_cart<0,0,1>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 2:  LAUNCH_KERNEL((type2_cart<0,0,2>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 3:  LAUNCH_KERNEL((type2_cart<0,0,3>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 10:  LAUNCH_KERNEL((type2_cart<0,1,0>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 11:  LAUNCH_KERNEL((type2_cart<0,1,1>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 12:  LAUNCH_KERNEL((type2_cart<0,1,2>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 110: LAUNCH_KERNEL((type2_cart<1,1,0>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 111: LAUNCH_KERNEL((type2_cart<1,1,1>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 112: LAUNCH_KERNEL((type2_cart<1,1,2>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 20:  LAUNCH_KERNEL((type2_cart<0,2,0>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 21:  LAUNCH_KERNEL((type2_cart<0,2,1>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 30:  LAUNCH_KERNEL((type2_cart<0,3,0>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+    case 120: LAUNCH_KERNEL((type2_cart<1,2,0>), blocks, threads, 0, stream, gctr, ao_loc, nao, tasks, ntasks, ecpbas, ecploc, atm, bas, env); break;
+
+    // General kernel
+    default: {
+        const int li1 = li+1;
+        const int lj1 = lj+1;
+        const int nfi = (li+1)*(li+2)/2;
+        const int nfj = (lj+1)*(lj+2)/2;
+        const int lic1 = li+lc+1;
+        const int ljc1 = lj+lc+1;
+        const int lcc1 = 2*lc+1;
+        const int blki = (lic1+1)/2 * lcc1;
+        const int blkj = (ljc1+1)/2 * lcc1;
+
+        int smem_size0 = (li+lj+1) * lic1 * ljc1; // rad_all
+        int smem_size1 = li1*(li1+1)*(li1+2)/6 * blki; // omegai
+        int smem_size2 = lj1*(lj1+1)*(lj1+2)/6 * blkj; // omegaj
+        int smem_size3 = li1*nfi*lic1; // angi
+        int smem_size4 = lj1*nfj*ljc1; // angj
+        int smem_size = smem_size0 + smem_size1 + smem_size2 + smem_size3 + smem_size4;
+
+        LAUNCH_KERNEL(type2_cart_general, blocks, threads, smem_size*sizeof(double), stream,
+            gctr,
+            li, lj, lc,
+            ao_loc, nao,
+            tasks, ntasks,
+            ecpbas, ecploc,
+            atm, bas, env);
+    }}
+    return 0;
 }
